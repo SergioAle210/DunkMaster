@@ -1,14 +1,6 @@
+# -*- coding: utf-8 -*-
 """
-DunkMaster — Terminal chat client using OpenAI Chat Completions + MCP remote.
-Spanish CLI, English code comments.
-
-Commands:
-  :help
-  :model <name>                 Switch model (e.g., gpt-4.1-mini)
-  :mcp.connect <url>            Connect to remote MCP (Streamable HTTP), e.g., http://localhost:8000/mcp
-  :mcp.tools                    List available MCP tools
-  :mcp.call <tool> <json-args>  Call a tool with JSON args, e.g., :mcp.call time_now {}
-  :quit                         Exit
+DunkMaster — Terminal chat client using OpenAI Chat Completions + MCP (HTTP/STDIO).
 """
 import os
 import asyncio
@@ -19,13 +11,14 @@ from dotenv import load_dotenv
 
 from dunkmaster.llm import LLMClient
 from dunkmaster.memory import Memory
-from dunkmaster.mcp_client import RemoteMCP
+from dunkmaster.mcp_client import RemoteMCP, LocalMCP
+from dunkmaster.logger import LOG_PATH
 
-# Load both ./.secrets/.venv and ./.secrets/.env (do not commit these files)
+# Load both ./.secrets/.venv and ./.secrets/.env
 load_dotenv(dotenv_path=Path(".") / ".secrets" / ".venv")
 load_dotenv(dotenv_path=Path(".") / ".secrets" / ".env")
 
-BANNER = "DunkMaster 🏀 — Chat en terminal (OpenAI). Escribe ':help' para ver comandos."
+BANNER = "DunkMaster 🏀 — Chat en terminal (OpenAI + MCP). Escribe ':help' para ver comandos."
 
 def print_help():
     print("""
@@ -33,8 +26,13 @@ Comandos:
   :help
   :model <name>                 Cambia de modelo (p. ej., gpt-4.1-mini)
   :mcp.connect <url>            Conecta a un servidor MCP remoto (HTTP)
-  :mcp.tools                    Lista herramientas MCP disponibles
-  :mcp.call <tool> <json-args>  Llama una herramienta MCP con JSON (ej.: :mcp.call time_now {})
+  :mcp.tools                    Lista herramientas del último MCP conectado
+  :mcp.call <tool> <json-args>  Llama una herramienta del último MCP
+  :mcp.fs <root>                Lanza y conecta Filesystem MCP oficial (local, stdio)
+  :mcp.git <repo>               Lanza y conecta Git MCP oficial (local, stdio)
+  :demo.git <repo>              Escenario: init + README + add + commit usando FS/Git MCP
+  :log                          Muestra la ruta del log
+  :log.tail                     Muestra las últimas 20 líneas del log
   :quit                         Salir
 """)
 
@@ -43,7 +41,10 @@ async def main():
     model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
     llm = LLMClient(model=model)
     mem = Memory()
-    mcp = RemoteMCP()
+
+    current_mcp = None
+    fs_mcp = None
+    git_mcp = None
 
     while True:
         user = Prompt.ask("[tú]")
@@ -53,7 +54,23 @@ async def main():
             print_help()
             continue
 
-        # Switch model
+        if user.strip() == ":log":
+            print(f"Log MCP: {LOG_PATH}")
+            print("(Usa ':log.tail' para ver las últimas líneas)")
+            continue
+
+        if user.strip() == ":log.tail":
+            try:
+                p = Path(LOG_PATH)
+                if not p.exists():
+                    print("Aún no hay log. Ejecuta primero comandos MCP.")
+                else:
+                    lines = p.read_text(encoding="utf-8").strip().splitlines()[-20:]
+                    print("\n".join(lines) if lines else "(sin entradas)")
+            except Exception as e:
+                print(f"No se pudo leer el log: {e}")
+            continue
+
         if user.startswith(":model "):
             name = user.split(" ", 1)[1].strip()
             os.environ["OPENAI_MODEL"] = name
@@ -61,30 +78,55 @@ async def main():
             print(f"✔ Modelo establecido: {name}")
             continue
 
-        # Connect to Remote MCP
         if user.startswith(":mcp.connect "):
             url = user.split(" ", 1)[1].strip()
             try:
-                await mcp.connect(url)
-                print(f"✔ MCP conectado a: {url}")
+                current_mcp = RemoteMCP()
+                await current_mcp.connect(url)
+                print(f"✔ MCP (HTTP) conectado: {url}")
             except Exception as e:
-                print(f"✖ No se pudo conectar MCP: {e}")
+                print(f"✖ No se pudo conectar MCP (HTTP): {e}")
             continue
 
-        # List tools
+        if user.startswith(":mcp.fs "):
+            root = user.split(" ", 1)[1].strip()
+            try:
+                fs_mcp = LocalMCP.filesystem(root)
+                await fs_mcp.connect()
+                current_mcp = fs_mcp
+                tools = await fs_mcp.list_tools()
+                print(f"✔ Filesystem MCP listo (root={root}). Herramientas: " +
+                      ", ".join([t.name for t in tools.tools]))
+            except Exception as e:
+                print(f"✖ No se pudo lanzar Filesystem MCP: {e}")
+            continue
+
+        if user.startswith(":mcp.git "):
+            repo = user.split(" ", 1)[1].strip()
+            try:
+                # Asegúrate de que la carpeta exista (evita fallas de arranque)
+                Path(repo).mkdir(parents=True, exist_ok=True)
+                git_mcp = LocalMCP.git(repo)
+                await git_mcp.connect()
+                current_mcp = git_mcp
+                tools = await git_mcp.list_tools()
+                print(f"✔ Git MCP listo (repo={repo}). Herramientas: " +
+                      ", ".join([t.name for t in tools.tools]))
+            except Exception as e:
+                print(f"✖ No se pudo lanzar Git MCP: {e}")
+            continue
+
         if user.strip() == ":mcp.tools":
-            if not mcp.connected:
-                print("Conéctate primero: :mcp.connect http://localhost:8000/mcp")
+            if not current_mcp or not current_mcp.connected:
+                print("Conéctate primero a un MCP: :mcp.connect URL ó :mcp.fs ó :mcp.git")
                 continue
-            tools = await mcp.list_tools()
-            names = [t.name for t in tools.tools]
-            print("Herramientas MCP:", ", ".join(names) if names else "(ninguna)")
+            tools = await current_mcp.list_tools()
+            print("Herramientas:", ", ".join([t.name for t in tools.tools]) or "(ninguna)")
             continue
 
-        # Call tool
         if user.startswith(":mcp.call "):
-            if not mcp.connected:
-                print("Conéctate primero: :mcp.connect http://localhost:8000/mcp")
+            if not current_mcp or not current_mcp.connected:
+                print("Conéctate primero a un MCP: :mcp.connect URL ó :mcp.fs ó :mcp.git")
                 continue
             try:
                 _, rest = user.split(" ", 1)
@@ -94,24 +136,80 @@ async def main():
                 print("Uso: :mcp.call <tool> <json-args>")
                 continue
             try:
-                result = await mcp.call_tool(tool, args)
-                # Print textual content when present; otherwise, dump structured
+                result = await current_mcp.call_tool(tool, args)
                 txt = ""
-                if result.content:
+                if getattr(result, "content", None):
                     block = result.content[0]
                     txt = getattr(block, "text", "") or str(block)
-                print("⮕ Resultado MCP:", result.structuredContent or txt or result.model_dump())
+                print("⮕ Resultado MCP:", getattr(result, "structuredContent", None) or txt or result.model_dump())
             except Exception as e:
                 print(f"✖ Error al llamar herramienta: {e}")
             continue
 
-        # Regular LLM conversation
+        if user.startswith(":demo.git "):
+            repo = user.split(" ", 1)[1].strip()
+
+            # 1) Git MCP (asegura repo)
+            try:
+                Path(repo).mkdir(parents=True, exist_ok=True)
+                if not git_mcp or not git_mcp.connected:
+                    git_mcp = LocalMCP.git(repo)
+                    await git_mcp.connect()
+                init_tool = await git_mcp.find_tool(["init"])  # puede no existir
+                if init_tool:
+                    await git_mcp.call_tool(init_tool, {})
+                    print(f"✔ Repo inicializado con '{init_tool}'")
+                else:
+                    print("ℹ No encontré 'init' (si ya es repo git, es normal).")
+            except Exception as e:
+                print(f"✖ Git MCP error: {e}")
+                continue
+
+            # 2) Filesystem MCP en el mismo repo
+            try:
+                if not fs_mcp or not fs_mcp.connected:
+                    fs_mcp = LocalMCP.filesystem(repo)
+                    await fs_mcp.connect()
+            except Exception as e:
+                print(f"✖ Filesystem MCP error: {e}")
+                continue
+
+            # 3) Crear README vía FS
+            try:
+                write_tool = await fs_mcp.find_tool(["write", "file"]) or await fs_mcp.find_tool(["write"])
+                if not write_tool:
+                    print("✖ No hallé herramienta para escribir archivos en Filesystem MCP.")
+                    continue
+                readme_text = "# DunkMaster Demo\n\nCreated via Filesystem MCP.\n"
+                await fs_mcp.call_tool(write_tool, {"path": "README.md", "content": readme_text})
+                print(f"✔ README.md creado con '{write_tool}'")
+            except Exception as e:
+                print(f"✖ Error creando README: {e}")
+                continue
+
+            # 4) add + commit vía Git
+            try:
+                add_tool = await git_mcp.find_tool(["add"]) or await git_mcp.find_tool(["stage"])
+                commit_tool = await git_mcp.find_tool(["commit"])
+                if not add_tool or not commit_tool:
+                    print("✖ No encontré 'add'/'commit'. Revisa ':mcp.tools' en Git MCP.")
+                    continue
+                await git_mcp.call_tool(add_tool, {"paths": ["README.md"]})
+                await git_mcp.call_tool(commit_tool, {"message": "docs: add README via MCP"})
+                print(f"✔ README agregado y commit realizado ('{add_tool}' + '{commit_tool}')")
+            except Exception as e:
+                print(f"✖ Error en add/commit: {e}")
+                continue
+
+            current_mcp = git_mcp
+            print("✔ Escenario Git completado. Revisa el log con ':log.tail'")
+            continue
+
+        # Conversación normal LLM
         mem.add_user(user)
         answer = llm.ask(mem.window())
         mem.add_assistant(answer)
         print("[DunkMaster]", answer)
-
-    await mcp.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
