@@ -83,21 +83,20 @@ class LocalMCP:
 
     @staticmethod
     def filesystem(root: str) -> "LocalMCP":
-        # Some Node servers prefer explicit transport flag:
-        # npx @modelcontextprotocol/server-filesystem --transport stdio --root <root>
+        # Official server accepts --root; stdio is the default transport
         return LocalMCP(
             "filesystem",
             "npx",
-            ["-y", "@modelcontextprotocol/server-filesystem", "--transport", "stdio", "--root", root],
+            ["-y", "@modelcontextprotocol/server-filesystem", "--root", root],
         )
 
     @staticmethod
     def git(repo: str) -> "LocalMCP":
-        # npx @modelcontextprotocol/server-git --transport stdio --repo <repo>
+        # Official server accepts --repo; ensure it's a valid git repo before spawning
         return LocalMCP(
             "git",
             "npx",
-            ["-y", "@modelcontextprotocol/server-git", "--transport", "stdio", "--repo", repo],
+            ["-y", "@modelcontextprotocol/server-git", "--repo", repo],
         )
 
     async def connect(self):
