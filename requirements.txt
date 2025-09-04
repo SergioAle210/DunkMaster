@@ -1,0 +1,6 @@
+openai>=1.40.0
+mcp>=1.10.0
+starlette>=0.37.2
+uvicorn>=0.30.0
+python-dotenv>=1.0.1
+rich>=13.7
