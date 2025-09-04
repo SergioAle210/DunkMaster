@@ -1,4 +1,3 @@
-# English comments
 class Memory:
     """Local rolling transcript used by the CLI for context and telemetry."""
     def __init__(self):

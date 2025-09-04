@@ -1,4 +1,3 @@
-# English comments on purpose
 from typing import List, Dict, Optional
 import os
 from openai import OpenAI

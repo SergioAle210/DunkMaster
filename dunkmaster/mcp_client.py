@@ -1,4 +1,3 @@
-# English comments
 from typing import Optional, Tuple
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client

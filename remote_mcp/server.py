@@ -1,4 +1,3 @@
-# English comments on purpose
 """
 DunkMaster Remote MCP — minimal Streamable HTTP server.
 
