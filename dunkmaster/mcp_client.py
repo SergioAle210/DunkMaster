@@ -1,4 +1,3 @@
-# English comments
 import shutil
 from typing import Optional, Tuple, List
 
@@ -73,7 +72,7 @@ class RemoteMCP:
 
 
 class LocalMCP:
-    """STDIO client that spawns official Node servers via npx."""
+    """STDIO client that spawns official servers via npx (filesystem) or python module (git)."""
     def __init__(self, name: str, command: str, args: List[str]):
         self.name = name
         self.params = StdioServerParameters(command=command, args=args, env=None)
@@ -83,20 +82,21 @@ class LocalMCP:
 
     @staticmethod
     def filesystem(root: str) -> "LocalMCP":
-        # Official server accepts --root; stdio is the default transport
+        # Correct invocation: pass allowed directories as positional args (no --root).
+        # Example: npx -y @modelcontextprotocol/server-filesystem .
         return LocalMCP(
             "filesystem",
             "npx",
-            ["-y", "@modelcontextprotocol/server-filesystem", "--root", root],
+            ["-y", "@modelcontextprotocol/server-filesystem", root],
         )
 
     @staticmethod
     def git(repo: str) -> "LocalMCP":
-        # Official server accepts --repo; ensure it's a valid git repo before spawning
+        # Official Git server is Python-based: python -m mcp_server_git --repository <repo>
         return LocalMCP(
             "git",
-            "npx",
-            ["-y", "@modelcontextprotocol/server-git", "--repo", repo],
+            "python",
+            ["-m", "mcp_server_git", "--repository", repo],
         )
 
     async def connect(self):
