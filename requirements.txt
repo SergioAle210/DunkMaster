@@ -4,3 +4,4 @@ starlette>=0.37.2
 uvicorn>=0.30.0
 python-dotenv>=1.0.1
 rich>=13.7
+mcp-server-git>=0.3.0
