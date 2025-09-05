@@ -5,6 +5,7 @@ DunkMaster — Terminal chat client using OpenAI Chat Completions + MCP (HTTP/ST
 import os
 import asyncio
 import json
+import subprocess
 from pathlib import Path
 from rich.prompt import Prompt
 from dotenv import load_dotenv
@@ -36,6 +37,15 @@ Comandos:
   :quit                         Salir
 """)
 
+def ensure_git_repo(repo_path: str):
+    """Ensure 'repo_path' is a valid git repo. If not, run 'git init'."""
+    p = Path(repo_path)
+    p.mkdir(parents=True, exist_ok=True)
+    if not (p / ".git").exists():
+        # Windows-friendly 'git init'
+        subprocess.run(["git", "init", str(p)], check=True)
+
+
 async def main():
     print(BANNER)
     model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
@@ -51,8 +61,7 @@ async def main():
         if user.strip() in (":quit", ":salir", ":q", ":exit"):
             break
         if user.strip() == ":help":
-            print_help()
-            continue
+            print_help(); continue
 
         if user.strip() == ":log":
             print(f"Log MCP: {LOG_PATH}")
@@ -104,8 +113,7 @@ async def main():
         if user.startswith(":mcp.git "):
             repo = user.split(" ", 1)[1].strip()
             try:
-                # Asegúrate de que la carpeta exista (evita fallas de arranque)
-                Path(repo).mkdir(parents=True, exist_ok=True)
+                ensure_git_repo(repo)  # <-- ensure '.git' exists BEFORE spawning MCP server
                 git_mcp = LocalMCP.git(repo)
                 await git_mcp.connect()
                 current_mcp = git_mcp
@@ -151,7 +159,7 @@ async def main():
 
             # 1) Git MCP (asegura repo)
             try:
-                Path(repo).mkdir(parents=True, exist_ok=True)
+                ensure_git_repo(repo)
                 if not git_mcp or not git_mcp.connected:
                     git_mcp = LocalMCP.git(repo)
                     await git_mcp.connect()
@@ -162,8 +170,7 @@ async def main():
                 else:
                     print("ℹ No encontré 'init' (si ya es repo git, es normal).")
             except Exception as e:
-                print(f"✖ Git MCP error: {e}")
-                continue
+                print(f"✖ Git MCP error: {e}"); continue
 
             # 2) Filesystem MCP en el mismo repo
             try:
@@ -171,35 +178,30 @@ async def main():
                     fs_mcp = LocalMCP.filesystem(repo)
                     await fs_mcp.connect()
             except Exception as e:
-                print(f"✖ Filesystem MCP error: {e}")
-                continue
+                print(f"✖ Filesystem MCP error: {e}"); continue
 
             # 3) Crear README vía FS
             try:
                 write_tool = await fs_mcp.find_tool(["write", "file"]) or await fs_mcp.find_tool(["write"])
                 if not write_tool:
-                    print("✖ No hallé herramienta para escribir archivos en Filesystem MCP.")
-                    continue
+                    print("✖ No hallé herramienta para escribir archivos en Filesystem MCP."); continue
                 readme_text = "# DunkMaster Demo\n\nCreated via Filesystem MCP.\n"
                 await fs_mcp.call_tool(write_tool, {"path": "README.md", "content": readme_text})
                 print(f"✔ README.md creado con '{write_tool}'")
             except Exception as e:
-                print(f"✖ Error creando README: {e}")
-                continue
+                print(f"✖ Error creando README: {e}"); continue
 
             # 4) add + commit vía Git
             try:
                 add_tool = await git_mcp.find_tool(["add"]) or await git_mcp.find_tool(["stage"])
                 commit_tool = await git_mcp.find_tool(["commit"])
                 if not add_tool or not commit_tool:
-                    print("✖ No encontré 'add'/'commit'. Revisa ':mcp.tools' en Git MCP.")
-                    continue
+                    print("✖ No encontré 'add'/'commit'. Revisa ':mcp.tools' en Git MCP."); continue
                 await git_mcp.call_tool(add_tool, {"paths": ["README.md"]})
                 await git_mcp.call_tool(commit_tool, {"message": "docs: add README via MCP"})
                 print(f"✔ README agregado y commit realizado ('{add_tool}' + '{commit_tool}')")
             except Exception as e:
-                print(f"✖ Error en add/commit: {e}")
-                continue
+                print(f"✖ Error en add/commit: {e}"); continue
 
             current_mcp = git_mcp
             print("✔ Escenario Git completado. Revisa el log con ':log.tail'")
