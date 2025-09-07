@@ -130,10 +130,12 @@ class Orchestrator:
     async def _ensure_stats(self) -> LocalMCP:
         if self.state.stats and self.state.stats.connected:
             return self.state.stats
-        sp = os.getenv("STATS_MCP_PATH")  # e.g. ..\dunkmaster-stats-mcp\server.py
-        dp = os.getenv("STATS_DATA_PATH") # e.g. ..\dunkmaster-stats-mcp\data
+        sp = os.getenv("STATS_MCP_PATH")  
+        dp = os.getenv("STATS_DATA_PATH") 
         if not sp or not dp:
-            raise RuntimeError("Set STATS_MCP_PATH and STATS_DATA_PATH environment variables.")
+            raise RuntimeError(
+                "Set STATS_MCP_PATH and STATS_DATA_PATH in ./.secrets/.venv (no quotes)."
+            )
         stats = LocalMCP.stats(sp, dp)
         await stats.connect()
         self.state.stats = stats
