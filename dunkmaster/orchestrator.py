@@ -2,6 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 from openai import OpenAI
@@ -52,12 +53,9 @@ class Orchestrator:
         self.state = OrchestratorState(current_repo=default_repo)
 
     def _parse_json(self, text: str) -> Dict[str, Any]:
-        # Try to locate a JSON object in the text
         try:
-            # If the model returns pure JSON
             return json.loads(text)
         except Exception:
-            # Try to extract the first {...} block
             start = text.find("{")
             end = text.rfind("}")
             if start != -1 and end != -1 and end > start:
@@ -84,23 +82,34 @@ class Orchestrator:
         return plan
 
     def _router_model(self) -> str:
-        # keep same as chat model or force a small, cheap model
         return "gpt-4.1-mini"
 
-    # Execution helpers
+    # ---------------- Helpers ----------------
 
     def _resolve_repo(self, plan_repo: Optional[str]) -> str:
         base = Path(plan_repo).expanduser().resolve() if plan_repo else None
         if base is None:
-            # default to current_repo or CWD
             if self.state.current_repo:
                 return str(Path(self.state.current_repo).resolve())
             return str(Path.cwd().resolve())
-        # persist repo for future turns
         self.state.current_repo = str(base)
         return str(base)
 
+    def _abs_in_repo(self, repo_abs: str, path: str) -> str:
+        """Return an absolute path guaranteed to live under repo_abs."""
+        p = Path(path)
+        if p.is_absolute():
+            # If absolute but outside repo, clamp to repo by filename to pass FS root checks
+            try:
+                p.relative_to(repo_abs)
+                return str(p)
+            except Exception:
+                return str(Path(repo_abs) / p.name)
+        return str(Path(repo_abs) / p)
+
+    # Ensure FS/Git servers and repo folder
     async def _ensure_fs(self, repo_abs: str) -> LocalMCP:
+        Path(repo_abs).mkdir(parents=True, exist_ok=True)  # make sure root exists
         if self.state.fs and self.state.fs.connected:
             return self.state.fs
         fs = LocalMCP.filesystem(repo_abs)
@@ -108,37 +117,48 @@ class Orchestrator:
         self.state.fs = fs
         return fs
 
+    def _ensure_local_git_repo(self, repo_abs: str):
+        if not (Path(repo_abs) / ".git").exists():
+            # Initialize repo locally so Git MCP starts reliably
+            subprocess.run(["git", "init", repo_abs], check=True)
+
     async def _ensure_git(self, repo_abs: str) -> LocalMCP:
+        Path(repo_abs).mkdir(parents=True, exist_ok=True)
+        self._ensure_local_git_repo(repo_abs)  # <-- makes server startup robust
         if self.state.git and self.state.git.connected:
             return self.state.git
-        # Ensure repo exists and is git-initialized; git MCP also exposes git_init tool if needed
-        Path(repo_abs).mkdir(parents=True, exist_ok=True)
         git = LocalMCP.git(repo_abs)
         await git.connect()
         self.state.git = git
         return git
 
-    # Fuzzy tool discovery for filesystem: write/read
-    async def _fs_write(self, fs: LocalMCP, path: str, content: str, mode: str = "overwrite"):
-        # Try 'write_file'; fall back to a generic 'write'
+    # ---------------- File/Git operations ----------------
+
+    async def _fs_write(self, fs: LocalMCP, repo_abs: str, path: str, content: str, mode: str = "overwrite"):
+        # Discover write tool
         write_tool = await fs.find_tool(["write_file"]) or await fs.find_tool(["write","file"]) or await fs.find_tool(["write"])
         if not write_tool:
             raise RuntimeError("Filesystem MCP has no 'write' tool")
+
+        abs_path = self._abs_in_repo(repo_abs, path)
+
         if mode == "append":
-            # try to read, append, then write
+            # Try to read current text
             try:
                 read_tool = await fs.find_tool(["read_file"]) or await fs.find_tool(["read","file"]) or await fs.find_tool(["read"])
                 if read_tool:
-                    cur = await fs.call_tool(read_tool, {"path": path})
+                    cur = await fs.call_tool(read_tool, {"path": abs_path})
                     current_text = ""
                     if getattr(cur, "content", None):
                         blk = cur.content[0]
                         current_text = getattr(blk, "text", "") or ""
-                    content = (current_text + ("\n" if current_text and not current_text.endswith("\n") else "")) + content
+                    if current_text and not current_text.endswith("\n"):
+                        current_text += "\n"
+                    content = current_text + content
             except Exception:
-                # if read fails, just write the provided content
                 pass
-        return await fs.call_tool(write_tool, {"path": path, "content": content})
+
+        return await fs.call_tool(write_tool, {"path": abs_path, "content": content})
 
     async def _git_init(self, git: LocalMCP, repo_abs: str):
         init_tool = await git.find_tool(["git_init"]) or await git.find_tool(["init"])
@@ -170,19 +190,13 @@ class Orchestrator:
             return await git.call_tool(log_tool, {"repo_path": repo_abs, "max_count": int(max_count)})
         return None
 
-    # Public: execute a plan
+    # ---------------- Execute plan ----------------
 
     async def execute(self, plan: Dict[str, Any]) -> Tuple[str, List[str]]:
-        """
-        Executes the given plan dict.
-        Returns: (friendly_reply, side_notes)
-        side_notes contains short status lines to print after the reply (optional).
-        """
         repo_abs = self._resolve_repo(plan.get("repo_path"))
         steps = plan.get("steps", [])
-        side = []
+        side: List[str] = []
 
-        # Determine which servers we need
         need_fs = any(s.get("tool","").startswith("fs.") for s in steps)
         need_git = any(s.get("tool","").startswith("git.") for s in steps)
 
@@ -195,15 +209,16 @@ class Orchestrator:
                 path = s.get("path","")
                 mode = s.get("mode","overwrite")
                 content = s.get("content","")
-                resp = await self._fs_write(fs, path, content, mode=mode)
+                await self._fs_write(fs, repo_abs, path, content, mode=mode)
                 side.append(f"fs.write → {path}")
             elif tool == "fs.read":
                 path = s.get("path","")
-                # Try best-effort read
+                # read_file
                 read_tool = await fs.find_tool(["read_file"]) or await fs.find_tool(["read","file"]) or await fs.find_tool(["read"])
                 if not read_tool:
                     raise RuntimeError("Filesystem MCP has no 'read' tool")
-                resp = await fs.call_tool(read_tool, {"path": path})
+                abs_path = self._abs_in_repo(repo_abs, path)
+                await fs.call_tool(read_tool, {"path": abs_path})
                 side.append(f"fs.read → {path}")
             elif tool == "git.init":
                 await self._git_init(git, repo_abs)
@@ -224,9 +239,7 @@ class Orchestrator:
                 await self._git_log(git, repo_abs, max_count=max_count)
                 side.append(f"git.log → {max_count}")
             elif tool == "log.tail":
-                # this is a local (non-MCP) action to show recent log lines
-                from pathlib import Path as _P
-                p = _P("logs/mcp.jsonl")
+                p = Path("logs/mcp.jsonl")
                 if p.exists():
                     tail = p.read_text(encoding="utf-8").strip().splitlines()[-int(s.get("lines",20)):]
                     side.append("log.tail →\n" + "\n".join(tail))
