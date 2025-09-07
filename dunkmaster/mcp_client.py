@@ -6,6 +6,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from mcp.client.stdio import stdio_client
 import os
 from pathlib import Path
+import sys
 
 from dunkmaster.logger import log_mcp
 
@@ -148,10 +149,21 @@ class LocalMCP:
 
     @staticmethod
     def stats(server_path: str, data_path: str) -> "LocalMCP":
+        # strip quotes if the .env had them
+        server_path = server_path.strip().strip('"').strip("'")
+        data_path = data_path.strip().strip('"').strip("'")
+
         sp = str(Path(server_path).expanduser().resolve())
         dp = str(Path(data_path).expanduser().resolve())
+
+        if not Path(sp).exists():
+            raise RuntimeError(f"Stats MCP server not found: {sp}")
+        if not Path(dp).exists():
+            raise RuntimeError(f"Stats data folder not found: {dp}")
+
+        # Use the same interpreter as the chatbot's venv:
         return LocalMCP(
             "stats",
-            "python",
+            sys.executable,
             [sp, "--data", dp],
         )
