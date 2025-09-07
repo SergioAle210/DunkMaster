@@ -82,8 +82,7 @@ class LocalMCP:
 
     @staticmethod
     def filesystem(root: str) -> "LocalMCP":
-        # Correct invocation: pass allowed directories as positional args (no --root).
-        # Example: npx -y @modelcontextprotocol/server-filesystem .
+        # Correct invocation: pass allowed directories as positional args (no flags).
         return LocalMCP(
             "filesystem",
             "npx",
