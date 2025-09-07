@@ -8,15 +8,16 @@ from dunkmaster.llm import LLMClient
 from dunkmaster.memory import Memory
 from dunkmaster.orchestrator import Orchestrator
 
-# Load both ./.secrets/.venv and ./.secrets/.env (keep secrets out of git)
 load_dotenv(dotenv_path=Path(".") / ".secrets" / ".venv")
 load_dotenv(dotenv_path=Path(".") / ".secrets" / ".env")
 
 BANNER = (
     "DunkMaster 🏀 — Chat natural (OpenAI + MCP).\n"
-    "Escribe tus solicitudes en lenguaje natural. Ejemplos:\n"
-    "  - Agrega esta línea al README del repo demo-repo y haz commit: \"Nueva línea\".\n"
-    "  - Muéstrame el estado de git del repo actual.\n"
+    "Habla normal. Ejemplos:\n"
+    "  - Crea README en demo-repo con 'Proyecto DunkMaster'.\n"
+    "  - Agrega una línea y haz commit con 'docs: add note'.\n"
+    "  - Muéstrame el contenido del README en demo-repo.\n"
+    "  - Muéstrame los últimos 3 commits de demo-repo.\n"
     "  - Enséñame las últimas 10 líneas del log.\n"
     "Escribe 'salir' para terminar."
 )
@@ -27,7 +28,6 @@ async def main():
     llm = LLMClient(model=model)
     mem = Memory()
 
-    # Default repo: current working directory
     default_repo = str(Path.cwd().resolve())
     orch = Orchestrator(default_repo=default_repo)
 
@@ -36,20 +36,23 @@ async def main():
         if user.strip().lower() in ("salir","exit","quit"):
             break
 
-        # 1) Ask router for a plan
         plan = orch.plan(user)
 
-        # 2) If plan has steps, execute them; otherwise answer normally
         if plan.get("steps"):
             try:
-                reply, side = await orch.execute(plan)
+                reply, side, results = await orch.execute(plan)
                 mem.add_user(user)
                 mem.add_assistant(reply)
                 print("[DunkMaster]", reply)
 
-                # Print side notes (e.g., what was executed or log tail)
+                if results:
+                    print("\n=== resultados ===")
+                    for r in results:
+                        print(r)
+                    print("==================\n")
+
                 if side:
-                    print("\n--- detalles de ejecución ---")
+                    print("--- detalles de ejecución ---")
                     for s in side:
                         print(s)
                     print("-----------------------------\n")
@@ -60,7 +63,6 @@ async def main():
                 mem.add_assistant(err)
                 print("[DunkMaster]", err)
         else:
-            # No actionable plan → regular chat answer
             mem.add_user(user)
             answer = llm.ask(mem.window())
             mem.add_assistant(answer)
