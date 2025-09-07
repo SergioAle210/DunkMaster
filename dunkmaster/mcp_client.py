@@ -4,6 +4,8 @@ from typing import Optional, Tuple, List
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.client.stdio import stdio_client
+import os
+from pathlib import Path
 
 from dunkmaster.logger import log_mcp
 
@@ -143,3 +145,13 @@ class LocalMCP:
                 await self._client_cm.__aexit__(None, None, None)
         finally:
             self.connected = False
+
+    @staticmethod
+    def stats(server_path: str, data_path: str) -> "LocalMCP":
+        sp = str(Path(server_path).expanduser().resolve())
+        dp = str(Path(data_path).expanduser().resolve())
+        return LocalMCP(
+            "stats",
+            "python",
+            [sp, "--data", dp],
+        )
