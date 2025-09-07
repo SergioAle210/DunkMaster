@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from openai import OpenAI
 from dunkmaster.mcp_client import LocalMCP
-from dunkmaster.logger import log_mcp
+import os
 
 ROUTER_SYSTEM = (
     "You are an action planner for a developer assistant that can call two MCP servers:\n"
@@ -35,6 +35,11 @@ ROUTER_SYSTEM = (
     "- When repo is mentioned, set repo_path; else leave it empty to keep current.\n"
     "- Prefer short, specific plans (1–4 steps). Avoid extra work.\n"
     "- If the request is purely informational (no file/git/log action), return steps: [].\n"
+    "Extra tools for NBA stats:\n"
+    '  {"tool":"stats.player_summary","player":"Michael Jordan"}\n'
+    '  {"tool":"stats.top_scorers","season":1996,"n":10}\n'
+    '  {"tool":"stats.compare_players","player_a":"Michael Jordan","player_b":"LeBron James","basis":"per_36"}\n'
+    '  {"tool":"stats.team_summary","season":1996,"team":"Chicago Bulls"}\n'
 )
 
 @dataclass
@@ -42,6 +47,7 @@ class OrchestratorState:
     current_repo: Optional[str] = None  # absolute path
     fs: Optional[LocalMCP] = None
     git: Optional[LocalMCP] = None
+    stats: Optional[LocalMCP] = None
 
 class Orchestrator:
     def __init__(self, default_repo: Optional[str] = None):
@@ -121,6 +127,18 @@ class Orchestrator:
         self.state.git = git
         return git
 
+    async def _ensure_stats(self) -> LocalMCP:
+        if self.state.stats and self.state.stats.connected:
+            return self.state.stats
+        sp = os.getenv("STATS_MCP_PATH")  # e.g. ..\dunkmaster-stats-mcp\server.py
+        dp = os.getenv("STATS_DATA_PATH") # e.g. ..\dunkmaster-stats-mcp\data
+        if not sp or not dp:
+            raise RuntimeError("Set STATS_MCP_PATH and STATS_DATA_PATH environment variables.")
+        stats = LocalMCP.stats(sp, dp)
+        await stats.connect()
+        self.state.stats = stats
+        return stats
+
     def _extract_text(self, resp) -> str:
         if getattr(resp, "content", None):
             blk = resp.content[0]
@@ -187,8 +205,10 @@ class Orchestrator:
 
         need_fs = any(s.get("tool","").startswith("fs.") for s in steps)
         need_git = any(s.get("tool","").startswith("git.") for s in steps)
+        need_stats= any(s.get("tool","").startswith("stats.") for s in steps)
         fs = await self._ensure_fs(repo_abs) if need_fs else None
         git = await self._ensure_git(repo_abs) if need_git else None
+        stats= await self._ensure_stats()       if need_stats else None
 
         for s in steps:
             tool = s.get("tool","")
@@ -246,6 +266,36 @@ class Orchestrator:
                 else:
                     results.append("Log MCP vacío.")
                 side.append("log.tail")
+
+            # ---------- stats.* ----------
+            if tool == "stats.player_summary":
+                # descubrimos la tool por keywords en caso de nombres diferentes
+                tname = await stats.find_tool(["player_summary"]) or "player_summary"
+                resp = await stats.call_tool(tname, {"player": s.get("player","")})
+                results.append(self._extract_text(resp) or str(resp.model_dump()))
+                side.append("stats.player_summary")
+
+            elif tool == "stats.top_scorers":
+                tname = await stats.find_tool(["top_scorers"]) or "top_scorers"
+                resp = await stats.call_tool(tname, {"season": int(s.get("season",0)),
+                                                     "n": int(s.get("n",10))})
+                results.append(self._extract_text(resp) or str(resp.model_dump()))
+                side.append(f"stats.top_scorers → {s.get('season')}")
+
+            elif tool == "stats.compare_players":
+                tname = await stats.find_tool(["compare_players"]) or "compare_players"
+                resp = await stats.call_tool(tname, {"player_a": s.get("player_a",""),
+                                                     "player_b": s.get("player_b",""),
+                                                     "basis": s.get("basis","per_game")})
+                results.append(self._extract_text(resp) or str(resp.model_dump()))
+                side.append("stats.compare_players")
+
+            elif tool == "stats.team_summary":
+                tname = await stats.find_tool(["team_summary"]) or "team_summary"
+                resp = await stats.call_tool(tname, {"season": int(s.get("season",0)),
+                                                     "team": s.get("team","")})
+                results.append(self._extract_text(resp) or str(resp.model_dump()))
+                side.append("stats.team_summary")
 
             else:
                 side.append(f"(ignored unknown tool: {tool})")
