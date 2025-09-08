@@ -4,12 +4,12 @@ A terminal chatbot wired to the **OpenAI API** and multiple **Model Context Prot
 
 - **Remote MCP (HTTP, Cloud Run)** — public endpoint used from the chatbot; exposes demo tools: `echo`, `uppercase`, `word_count`.
 - **Official local MCP servers** — Filesystem & Git (spawned by the chatbot over stdio).
-- **Local NBA Stats MCP** — your non‑trivial local server that queries 22 NBA CSVs (1947 → present).
+- **Local NBA Stats MCP** — your non-trivial local server that queries 22 NBA CSVs (1947 → present).
 
 This repository covers coursework items:  
 **(1)** LLM API connection, **(2)** session context, **(3)** interaction logging, **(4)** use of official local MCPs (FS + Git) via natural language, and **(7)** a remote MCP server deployed to the cloud and integrated with the chatbot.
 
-> **Security**: never commit secrets. Store them in `./.secrets/.venv` (preferred) or `./.secrets/.env`. Restart your shell after edits.
+> **Security**: never commit secrets. Store them in `./.secrets/.env` (single file). Restart your shell after edits.
 
 ---
 
@@ -18,7 +18,7 @@ This repository covers coursework items:
 ```
 .
 ├─ .secrets/
-│   └─ .venv                     # environment variables (NOT tracked)
+│   └─ .env                      # environment variables (NOT tracked)
 ├─ demo-repo/                    # sample repo that the bot can edit/commit
 ├─ dunkmaster/
 │   ├─ llm.py                    # OpenAI client (chat completions)
@@ -64,18 +64,21 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Create secrets (**no quotes**):
+Create secrets in **`.secrets/.env`** (**no quotes**):
 
 ```bash
 mkdir .secrets 2>NUL || true
+
 # REQUIRED
-echo OPENAI_API_KEY=sk-xxx                   >  .secrets/.venv
-echo OPENAI_MODEL=gpt-4.1-mini               >> .secrets/.venv
+echo OPENAI_API_KEY=sk-xxx                   >  .secrets/.env
+echo OPENAI_MODEL=gpt-4.1-mini               >> .secrets/.env
+
 # OPTIONAL (local stats MCP)
-# echo STATS_MCP_PATH=C:/path/to/MCP-Local-DunkMaster/server.py >> .secrets/.venv
-# echo STATS_DATA_PATH=C:/path/to/MCP-Local-DunkMaster/data     >> .secrets/.venv
+# echo STATS_MCP_PATH=C:/path/to/MCP-Local-DunkMaster/server.py >> .secrets/.env
+# echo STATS_DATA_PATH=C:/path/to/MCP-Local-DunkMaster/data     >> .secrets/.env
+
 # When the remote MCP is deployed:
-# echo REMOTE_MCP_URL=https://<your-cloud-run-url>              >> .secrets/.venv
+# echo REMOTE_MCP_URL=https://<your-cloud-run-url>              >> .secrets/.env
 ```
 
 Restart your shell to reload env vars.
@@ -116,12 +119,12 @@ The chatbot launches them itself (stdio):
 
 ---
 
-## Local NBA Stats MCP (non‑trivial)
+## Local NBA Stats MCP (non-trivial)
 
 In your separate repo **MCP-Local-DunkMaster** you expose tools like `player_summary`, `top_scorers`, `compare_players`, `team_summary` over the 22 CSVs.
 
 1. Install that server’s requirements and keep it accessible on disk.
-2. Point the chatbot to the server and data folder in `.secrets/.venv`:
+2. Point the chatbot to the server and data folder in `.secrets/.env`:
 
 ```
 STATS_MCP_PATH=C:/Users/.../MCP-Local-DunkMaster/server.py
@@ -161,7 +164,7 @@ $URL = gcloud run services describe dunkmaster-remote-mcp --region us-central1 -
 $URL
 ```
 
-Set the URL in the chatbot:
+Set the URL in `.secrets/.env` of the chatbot:
 
 ```
 REMOTE_MCP_URL=https://dunkmaster-remote-mcp-<...>.us-central1.run.app
@@ -178,7 +181,7 @@ Now you can say: “Usa el **servidor remoto** para poner en mayúsculas `Go Bul
 - **Filesystem MCP ‘Access denied’**: path must be under the configured `<root>`.
 - **`npx` errors on Windows**: don’t pass flags like `--root`; use positional root: `...server-filesystem <root>`.
 - **No logs**: ensure `logs/` exists and the app can write to `logs/mcp.jsonl`.
-- **Stats server errors**: check `STATS_MCP_PATH`/`STATS_DATA_PATH` (no quotes, forward slashes help on Windows).
+- **Stats server errors**: check `STATS_MCP_PATH`/`STATS_DATA_PATH` in `.secrets/.env` (no quotes; forward slashes help on Windows).
 
 ---
 
