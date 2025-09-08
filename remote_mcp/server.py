@@ -1,85 +1,112 @@
-"""
-DunkMaster Remote MCP — minimal Streamable HTTP server.
+# DunkMaster Remote MCP (HTTP)
+# English comments. Minimal MCP-like HTTP server for Cloud Run / any cloud.
 
-Transport: Streamable HTTP (MCP). Exposes lightweight, non-trivial-but-safe tools:
-  - ping()        : simple reachability check
-  - time_now()    : current ISO8601 timestamp
-  - nba_trivia()  : random basketball trivia (static list)
-
-Run:
-  python remote_mcp/server.py
-→ http://localhost:8000/mcp
-"""
-
-import contextlib
+from fastapi import FastAPI
+from pydantic import BaseModel
+from typing import List, Dict, Any
 import os
-import random
-from datetime import datetime, timezone
-from typing import TypedDict
+import uvicorn
 
-from starlette.applications import Starlette
-from starlette.routing import Mount
-
-from mcp.server.fastmcp import FastMCP, Context
-from mcp.server.session import ServerSession
+app = FastAPI(title="DunkMaster Remote MCP")
 
 
-# ---------- App state and MCP server ----------
-
-class AppCtx(TypedDict):
-    # room for future state if needed
-    ready: bool
-
-mcp = FastMCP("DunkMaster Remote MCP")
-
-@contextlib.asynccontextmanager
-async def lifespan(_server: FastMCP):
-    ctx: AppCtx = {"ready": True}
-    try:
-        yield ctx
-    finally:
-        pass
-
-mcp.settings.lifespan = lifespan  # attach typed lifespan to server
+# ---------- Models ----------
+class Tool(BaseModel):
+    name: str
+    description: str
+    inputSchema: Dict[str, Any]  # JSON Schema-like shape
 
 
-# ---------- Tools ----------
+class CallRequest(BaseModel):
+    name: str
+    arguments: Dict[str, Any] = {}
 
-@mcp.tool()
-def ping(ctx: Context[ServerSession, AppCtx]) -> dict:
-    """Return a heartbeat payload."""
-    return {"ok": True, "server": "DunkMaster Remote MCP"}
 
-@mcp.tool()
-def time_now(ctx: Context[ServerSession, AppCtx]) -> dict:
-    """Return current timestamp (UTC) in ISO8601."""
-    return {"utc": datetime.now(timezone.utc).isoformat()}
+class CallResponse(BaseModel):
+    content: List[Dict[str, Any]]  # e.g. [{"type":"text","text":"..."}]
+    isError: bool = False
 
-TRIVIA = [
-    # Keep trivia harmless and broadly known
-    "Michael Jordan won six NBA championships with the Chicago Bulls.",
-    "The NBA introduced the three-point line in the 1979–80 season.",
-    "Kareem Abdul-Jabbar was the all-time leading scorer for decades before LeBron passed him.",
-    "The shot clock in the NBA is 24 seconds.",
+
+# ---------- Tools catalog ----------
+TOOLS: List[Tool] = [
+    Tool(
+        name="echo",
+        description="Returns the same text.",
+        inputSchema={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    ),
+    Tool(
+        name="uppercase",
+        description="Converts text to UPPERCASE.",
+        inputSchema={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    ),
+    Tool(
+        name="word_count",
+        description="Counts words in the given text.",
+        inputSchema={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    ),
 ]
 
-@mcp.tool()
-def nba_trivia(ctx: Context[ServerSession, AppCtx]) -> dict:
-    """Return a random basketball trivia string."""
-    return {"trivia": random.choice(TRIVIA)}
+
+# ---------- Endpoints ----------
+@app.get("/")
+def root():
+    return {
+        "message": "DunkMaster Remote MCP is running.",
+        "docs": "/docs",
+        "tools": "/mcp/tools",
+    }
 
 
-# ---------- Build ASGI app and run ----------
+@app.get("/health")
+def health():
+    return {"ok": True}
 
-# Mount Streamable HTTP under "/" (the app itself exposes /mcp routes).
-app = Starlette(
-    routes=[
-        Mount("/", app=mcp.streamable_http_app()),
-    ]
-)
+
+@app.get("/mcp/tools")
+def mcp_tools() -> Dict[str, Any]:
+    # MCP-like tools listing for a simple HTTP client
+    return {"tools": [t.model_dump() for t in TOOLS]}
+
+
+@app.post("/mcp/call")
+def mcp_call(req: CallRequest) -> CallResponse:
+    name = req.name
+    args = req.arguments or {}
+    try:
+        if name == "echo":
+            txt = str(args.get("text", ""))
+            return CallResponse(content=[{"type": "text", "text": txt}])
+        elif name == "uppercase":
+            txt = str(args.get("text", ""))
+            return CallResponse(content=[{"type": "text", "text": txt.upper()}])
+        elif name == "word_count":
+            txt = str(args.get("text", ""))
+            wc = len([w for w in txt.split() if w.strip()])
+            return CallResponse(content=[{"type": "text", "text": str(wc)}])
+        else:
+            return CallResponse(
+                content=[{"type": "text", "text": f"Unknown tool: {name}"}],
+                isError=True,
+            )
+    except Exception as e:
+        return CallResponse(
+            content=[{"type": "text", "text": f"Error: {e}"}], isError=True
+        )
+
 
 if __name__ == "__main__":
-    import uvicorn
+    # Cloud Run provides PORT env var
     port = int(os.getenv("PORT", "8000"))
-    # IMPORTANT: pass the ASGI 'app' object, not an import string.
-    uvicorn.run(app, host="0.0.0.0", port=port, reload=False)
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False)
