@@ -1,81 +1,119 @@
+# -*- coding: utf-8 -*-
+"""
+MCP clients for DunkMaster:
+- LocalMCP: STDIO clients for official servers (filesystem/git) and your local stats MCP.
+- RemoteMCP (HTTP): minimal HTTP client for the remote MCP (Cloud Run FastAPI server).
+
+English comments for clarity.
+"""
+
+import os
+import sys
 import shutil
-from typing import Optional, Tuple, List
+from pathlib import Path
+from typing import Optional, Tuple, List, Dict, Any
+
+import httpx  # HTTP client for the remote MCP
 
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.streamable_http import streamablehttp_client
 from mcp.client.stdio import stdio_client
-import os
-from pathlib import Path
-import sys
 
 from dunkmaster.logger import log_mcp
 
 
+# ----------------------- helpers -----------------------
+
+
 def _find_tool_by_keywords(tools, keywords: List[str]) -> Optional[str]:
     """Return the first tool name that contains ALL keywords (case-insensitive)."""
+
     def ok(name: str) -> bool:
         l = name.lower()
         return all(k.lower() in l for k in keywords)
+
     for t in tools:
-        if ok(t.name):
-            return t.name
+        # t can be pydantic models (local MCP) or dicts (remote MCP)
+        name = getattr(t, "name", None) or t.get("name")  # type: ignore[arg-type]
+        if name and ok(name):
+            return name
     return None
 
 
+# ----------------------- Remote MCP (HTTP) -----------------------
+
+
 class RemoteMCP:
-    """Streamable HTTP client for remote MCP."""
-    def __init__(self):
-        self._client_cm = None
-        self._streams: Optional[Tuple] = None
-        self.session: Optional[ClientSession] = None
+    """
+    Minimal HTTP-based MCP client for your Cloud Run FastAPI server.
+    The server exposes:
+      - GET  /mcp/tools  -> {"tools":[{"name":...,"description":...,"inputSchema":{...}}, ...]}
+      - POST /mcp/call   -> {"content":[{"type":"text","text":"..."}], "isError": false}
+
+    We keep the API similar(ish) to the local MCP client: connect(), list_tools(), call_tool(), find_tool().
+    """
+
+    def __init__(self, base_url: str):
+        self.base_url = base_url.rstrip("/")
+        self.session: Optional[httpx.AsyncClient] = None
         self.connected = False
-        self.url: Optional[str] = None
+        self._tools: List[Dict[str, Any]] = []
 
-    async def connect(self, url: str):
-        self.url = url
+    async def connect(self):
         try:
-            self._client_cm = streamablehttp_client(url)
-            self._streams = await self._client_cm.__aenter__()
-            read_stream, write_stream, _ = self._streams
-            self.session = await ClientSession(read_stream, write_stream).__aenter__()
-            await self.session.initialize()
+            self.session = httpx.AsyncClient(timeout=30.0)
+            r = await self.session.get(f"{self.base_url}/mcp/tools")
+            r.raise_for_status()
+            data = r.json()
+            self._tools = data.get("tools", [])
             self.connected = True
-            log_mcp("sync", {"server": url, "raw": "connected"})
+            log_mcp("sync", {"server": "remote", "raw": "connected"})
         except Exception as e:
-            log_mcp("error", {"server": url, "raw": f"connect failed: {e}"})
+            log_mcp("error", {"server": "remote", "raw": f"connect failed: {e}"})
             raise
 
-    async def list_tools(self):
-        try:
-            resp = await self.session.list_tools()
-            log_mcp("response", {"server": self.url, "raw": resp.model_dump()})
-            return resp
-        except Exception as e:
-            log_mcp("error", {"server": self.url, "raw": f"list_tools failed: {e}"})
-            raise
-
-    async def call_tool(self, name: str, arguments: dict):
-        try:
-            log_mcp("request", {"server": self.url, "raw": {"name": name, "arguments": arguments}})
-            resp = await self.session.call_tool(name, arguments=arguments)
-            log_mcp("response", {"server": self.url, "raw": resp.model_dump()})
-            return resp
-        except Exception as e:
-            log_mcp("error", {"server": self.url, "raw": f"call_tool {name} failed: {e}"})
-            raise
-
-    async def close(self):
+    async def disconnect(self):
         try:
             if self.session:
-                await self.session.__aexit__(None, None, None)
-            if self._client_cm:
-                await self._client_cm.__aexit__(None, None, None)
+                await self.session.aclose()
         finally:
             self.connected = False
+
+    async def list_tools(self) -> List[Dict[str, Any]]:
+        try:
+            log_mcp("request", {"server": "remote", "raw": {"op": "list_tools"}})
+            # cached tools
+            out = list(self._tools)
+            log_mcp("response", {"server": "remote", "raw": {"tools": out}})
+            return out
+        except Exception as e:
+            log_mcp("error", {"server": "remote", "raw": f"list_tools failed: {e}"})
+            raise
+
+    async def find_tool(self, keywords: List[str]) -> Optional[str]:
+        return _find_tool_by_keywords(self._tools, keywords)
+
+    async def call_tool(self, name: str, arguments: Dict[str, Any]):
+        try:
+            payload = {"name": name, "arguments": arguments}
+            log_mcp("request", {"server": "remote", "raw": payload})
+            r = await self.session.post(f"{self.base_url}/mcp/call", json=payload)  # type: ignore[union-attr]
+            r.raise_for_status()
+            data = r.json()
+            log_mcp("response", {"server": "remote", "raw": data})
+            return data  # {"content":[{"type":"text","text":"..."}], "isError": false}
+        except Exception as e:
+            log_mcp(
+                "error", {"server": "remote", "raw": f"call_tool {name} failed: {e}"}
+            )
+            raise
+
+
+# ----------------------- Local MCP (STDIO) -----------------------
 
 
 class LocalMCP:
     """STDIO client that spawns official servers via npx (filesystem) or python module (git)."""
+
     def __init__(self, name: str, command: str, args: List[str]):
         self.name = name
         self.params = StdioServerParameters(command=command, args=args, env=None)
@@ -101,55 +139,9 @@ class LocalMCP:
             ["-m", "mcp_server_git", "--repository", repo],
         )
 
-    async def connect(self):
-        try:
-            if not shutil.which(self.params.command):
-                raise RuntimeError(f"{self.params.command} not found on PATH")
-            self._client_cm = stdio_client(self.params)
-            read_stream, write_stream = await self._client_cm.__aenter__()
-            self.session = await ClientSession(read_stream, write_stream).__aenter__()
-            await self.session.initialize()
-            self.connected = True
-            log_mcp("sync", {"server": self.name, "raw": "connected"})
-        except Exception as e:
-            log_mcp("error", {"server": self.name, "raw": f"connect failed: {e}"})
-            raise
-
-    async def list_tools(self):
-        try:
-            resp = await self.session.list_tools()
-            log_mcp("response", {"server": self.name, "raw": resp.model_dump()})
-            return resp
-        except Exception as e:
-            log_mcp("error", {"server": self.name, "raw": f"list_tools failed: {e}"})
-            raise
-
-    async def call_tool(self, name: str, arguments: dict):
-        try:
-            log_mcp("request", {"server": self.name, "raw": {"name": name, "arguments": arguments}})
-            resp = await self.session.call_tool(name, arguments=arguments)
-            log_mcp("response", {"server": self.name, "raw": resp.model_dump()})
-            return resp
-        except Exception as e:
-            log_mcp("error", {"server": self.name, "raw": f"call_tool {name} failed: {e}"})
-            raise
-
-    async def find_tool(self, keywords: List[str]) -> Optional[str]:
-        tools = await self.list_tools()
-        return _find_tool_by_keywords(tools.tools, keywords)
-
-    async def close(self):
-        try:
-            if self.session:
-                await self.session.__aexit__(None, None, None)
-            if self._client_cm:
-                await self._client_cm.__aexit__(None, None, None)
-        finally:
-            self.connected = False
-
     @staticmethod
     def stats(server_path: str, data_path: str) -> "LocalMCP":
-        # strip quotes if the .env had them
+        # Strip quotes if the .env had them
         server_path = server_path.strip().strip('"').strip("'")
         data_path = data_path.strip().strip('"').strip("'")
 
@@ -167,3 +159,54 @@ class LocalMCP:
             sys.executable,
             [sp, "--data", dp],
         )
+
+    async def connect(self):
+        try:
+            if not shutil.which(self.params.command):
+                raise RuntimeError(f"{self.params.command} not found on PATH")
+            self._client_cm = stdio_client(self.params)
+            read_stream, write_stream = await self._client_cm.__aenter__()
+            self.session = await ClientSession(read_stream, write_stream).__aenter__()
+            await self.session.initialize()
+            self.connected = True
+            log_mcp("sync", {"server": self.name, "raw": "connected"})
+        except Exception as e:
+            log_mcp("error", {"server": self.name, "raw": f"connect failed: {e}"})
+            raise
+
+    async def list_tools(self):
+        try:
+            resp = await self.session.list_tools()  # type: ignore[union-attr]
+            log_mcp("response", {"server": self.name, "raw": resp.model_dump()})
+            return resp
+        except Exception as e:
+            log_mcp("error", {"server": self.name, "raw": f"list_tools failed: {e}"})
+            raise
+
+    async def call_tool(self, name: str, arguments: dict):
+        try:
+            log_mcp(
+                "request",
+                {"server": self.name, "raw": {"name": name, "arguments": arguments}},
+            )
+            resp = await self.session.call_tool(name, arguments=arguments)  # type: ignore[union-attr]
+            log_mcp("response", {"server": self.name, "raw": resp.model_dump()})
+            return resp
+        except Exception as e:
+            log_mcp(
+                "error", {"server": self.name, "raw": f"call_tool {name} failed: {e}"}
+            )
+            raise
+
+    async def find_tool(self, keywords: List[str]) -> Optional[str]:
+        tools = await self.list_tools()
+        return _find_tool_by_keywords(tools.tools, keywords)  # type: ignore[attr-defined]
+
+    async def close(self):
+        try:
+            if self.session:
+                await self.session.__aexit__(None, None, None)
+            if self._client_cm:
+                await self._client_cm.__aexit__(None, None, None)
+        finally:
+            self.connected = False
