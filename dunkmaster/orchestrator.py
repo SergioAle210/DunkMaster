@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import os
 
 from openai import OpenAI
-from dunkmaster.mcp_client import LocalMCP, RemoteMCP
+from dunkmaster.mcp_client import LocalMCP, RemoteMCP, JsonRpcMCP
 
 
 # Router / planner system prompt:
@@ -140,15 +140,20 @@ class Orchestrator:
         self.state.git = git
         return git
 
-    async def _ensure_stats(self) -> LocalMCP:
+    async def _ensure_stats(self) -> LocalMCP | JsonRpcMCP:
         if self.state.stats and self.state.stats.connected:
             return self.state.stats
+        url = os.getenv("STATS_MCP_URL")
+        if url:
+            stats = JsonRpcMCP(url, server_name="stats-jsonrpc")
+            await stats.connect()
+            self.state.stats = stats  # type: ignore[assignment]
+            return stats
+        # fallback: spawn via stdio (como ya lo tenías)
         sp = os.getenv("STATS_MCP_PATH")
         dp = os.getenv("STATS_DATA_PATH")
         if not sp or not dp:
-            raise RuntimeError(
-                "Set STATS_MCP_PATH and STATS_DATA_PATH in ./.secrets/.venv (no quotes)."
-            )
+            raise RuntimeError("Set STATS_MCP_URL or STATS_MCP_PATH/STATS_DATA_PATH in .secrets/.env")
         stats = LocalMCP.stats(sp, dp)
         await stats.connect()
         self.state.stats = stats
@@ -159,7 +164,7 @@ class Orchestrator:
             return self.state.remote
         url = os.getenv("REMOTE_MCP_URL")
         if not url:
-            raise RuntimeError("Set REMOTE_MCP_URL in ./.secrets/.venv (no quotes).")
+            raise RuntimeError("Set REMOTE_MCP_URL in ./.secrets/.env (no quotes).")
         remote = RemoteMCP(url)
         await remote.connect()
         self.state.remote = remote
@@ -171,6 +176,26 @@ class Orchestrator:
         if getattr(resp, "content", None):
             blk = resp.content[0]
             return getattr(blk, "text", "") or str(blk)
+        return ""
+    
+    @staticmethod
+    def _extract_any_text(resp) -> str:
+        """Return text from either a pydantic MCP response (.content) or a JSON-RPC dict."""
+        # pydantic-style (SDK): resp.content -> [{'text': '...'}]
+        if hasattr(resp, "content"):
+            try:
+                blk = resp.content[0]
+                return getattr(blk, "text", "") or str(blk)
+            except Exception:
+                pass
+        # JSON-RPC style (dict): {'content': [{'type':'text','text':'...'}]}
+        if isinstance(resp, dict):
+            try:
+                items = resp.get("content", [])
+                if items and isinstance(items, list):
+                    return str(items[0].get("text", ""))
+            except Exception:
+                pass
         return ""
 
     @staticmethod
@@ -353,20 +378,16 @@ class Orchestrator:
             if t == "stats.player_summary":
                 tname = await stats.find_tool(["player_summary"]) or "player_summary"  # type: ignore[union-attr]
                 resp = await stats.call_tool(tname, {"player": s.get("player", "")})  # type: ignore[union-attr]
-                results.append(
-                    self._extract_local_text(resp)
-                    or str(getattr(resp, "model_dump", lambda: {})())
-                )
+                txt = self._extract_any_text(resp)
+                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("stats.player_summary")
                 continue
 
             if t == "stats.top_scorers":
                 tname = await stats.find_tool(["top_scorers"]) or "top_scorers"  # type: ignore[union-attr]
                 resp = await stats.call_tool(tname, {"season": int(s.get("season", 0)), "n": int(s.get("n", 10))})  # type: ignore[union-attr]
-                results.append(
-                    self._extract_local_text(resp)
-                    or str(getattr(resp, "model_dump", lambda: {})())
-                )
+                txt = self._extract_any_text(resp)
+                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append(f"stats.top_scorers → {s.get('season')}")
                 continue
 
@@ -380,20 +401,16 @@ class Orchestrator:
                         "basis": s.get("basis", "per_game"),
                     },
                 )  # type: ignore[union-attr]
-                results.append(
-                    self._extract_local_text(resp)
-                    or str(getattr(resp, "model_dump", lambda: {})())
-                )
+                txt = self._extract_any_text(resp)
+                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("stats.compare_players")
                 continue
 
             if t == "stats.team_summary":
                 tname = await stats.find_tool(["team_summary"]) or "team_summary"  # type: ignore[union-attr]
                 resp = await stats.call_tool(tname, {"season": int(s.get("season", 0)), "team": s.get("team", "")})  # type: ignore[union-attr]
-                results.append(
-                    self._extract_local_text(resp)
-                    or str(getattr(resp, "model_dump", lambda: {})())
-                )
+                txt = self._extract_any_text(resp)
+                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("stats.team_summary")
                 continue
 
@@ -401,21 +418,23 @@ class Orchestrator:
             if t == "remote.echo":
                 name = (await remote.find_tool(["echo"])) or "echo"  # type: ignore[union-attr]
                 resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                results.append(self._extract_remote_text(resp))
+                txt = self._extract_any_text(resp)
+                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("remote.echo")
                 continue
 
             if t == "remote.uppercase":
                 name = (await remote.find_tool(["uppercase"])) or "uppercase"  # type: ignore[union-attr]
                 resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                results.append(self._extract_remote_text(resp))
+                txt = self._extract_any_text(resp)
+                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("remote.uppercase")
                 continue
 
             if t == "remote.word_count":
                 name = (await remote.find_tool(["word_count"])) or "word_count"  # type: ignore[union-attr]
                 resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                txt = self._extract_remote_text(resp)
+                txt = self._extract_any_text(resp)
                 results.append("word_count=" + txt if txt else "word_count=?")
                 side.append("remote.word_count")
                 continue
