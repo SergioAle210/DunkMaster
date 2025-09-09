@@ -3,8 +3,6 @@
 MCP clients for DunkMaster:
 - LocalMCP: STDIO clients for official servers (filesystem/git) and your local stats MCP.
 - RemoteMCP (HTTP): minimal HTTP client for the remote MCP (Cloud Run FastAPI server).
-
-English comments for clarity.
 """
 
 import os
@@ -209,4 +207,62 @@ class LocalMCP:
             if self._client_cm:
                 await self._client_cm.__aexit__(None, None, None)
         finally:
+            self.connected = False
+
+class JsonRpcMCP:
+    """HTTP JSON-RPC 2.0 client without MCP SDK."""
+    def __init__(self, url: str, server_name: str = "stats-jsonrpc"):
+        self.url = url.rstrip("/")
+        self.server_name = server_name
+        self.session: httpx.AsyncClient | None = None
+        self.connected = False
+        self._id = 0
+        self._tools = []
+
+    async def _rpc(self, method: str, params: dict) -> dict:
+        self._id += 1
+        payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
+        from dunkmaster.logger import log_mcp
+        log_mcp("request", {"server": self.server_name, "raw": payload})
+        r = await self.session.post(self.url, json=payload)  # type: ignore[union-attr]
+        r.raise_for_status()
+        data = r.json()
+        if "error" in data:
+            log_mcp("response", {"server": self.server_name, "raw": data})
+            raise RuntimeError(str(data["error"]))
+        res = data.get("result", {})
+        log_mcp("response", {"server": self.server_name, "raw": res})
+        return res
+
+    async def connect(self):
+        self.session = httpx.AsyncClient(timeout=30.0)
+        await self._rpc("initialize", {})
+        tools = await self._rpc("tools/list", {})
+        self._tools = tools.get("tools", [])
+        self.connected = True
+        from dunkmaster.logger import log_mcp
+        log_mcp("sync", {"server": self.server_name, "raw": "connected"})
+
+    async def list_tools(self):
+        return {"tools": self._tools}
+
+    async def find_tool(self, keywords):
+        def ok(name: str) -> bool:
+            l = name.lower()
+            return all(k.lower() in l for k in keywords)
+        for t in self._tools:
+            n = t.get("name")
+            if n and ok(n):
+                return n
+        return None
+
+    async def call_tool(self, name: str, arguments: dict):
+        return await self._rpc("tools/call", {"name": name, "arguments": arguments})
+
+    async def close(self):
+        try:
+            await self._rpc("shutdown", {})
+        finally:
+            if self.session:
+                await self.session.aclose()
             self.connected = False
