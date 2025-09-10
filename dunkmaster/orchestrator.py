@@ -1,4 +1,12 @@
-# -*- coding: utf-8 -*-
+"""
+orchestrator.py — Plan and execute tool calls from natural language.
+
+- Uses OpenAI to produce a JSON plan with steps (fs.*, git.*, stats.*, remote.*).
+- Manages MCP connections: filesystem/git (STDIO), stats (STDIO or JSON-RPC HTTP),
+  and a remote HTTP MCP.
+- Runs steps sequentially and returns (final_reply, side_log, results_texts).
+"""
+
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,8 +18,7 @@ import os
 from openai import OpenAI
 from dunkmaster.mcp_client import LocalMCP, RemoteMCP, JsonRpcMCP
 
-
-# Router / planner system prompt:
+# System prompt for the planner: always return a strict JSON plan.
 ROUTER_SYSTEM = (
     "You are an action planner for a developer assistant that can call these MCP servers:\n"
     "- filesystem MCP (root = repo_path) for reading/writing files\n"
@@ -49,7 +56,6 @@ ROUTER_SYSTEM = (
     "- If the request is purely informational (no file/git/log/stat/remote action), return steps: [].\n"
 )
 
-
 @dataclass
 class OrchestratorState:
     current_repo: Optional[str] = None  # absolute path
@@ -60,33 +66,32 @@ class OrchestratorState:
 
 
 class Orchestrator:
+    """Plans with OpenAI and executes steps against MCP servers."""
     def __init__(self, default_repo: Optional[str] = None):
         self.client = OpenAI()
         self.state = OrchestratorState(current_repo=default_repo)
 
-    # ---------------- planning ----------------
+    # Planning
 
     def _router_model(self) -> str:
         return os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 
     def _parse_json(self, text: str) -> Dict[str, Any]:
+        """Be tolerant to wrappers; try to extract the first JSON object."""
         try:
             return json.loads(text)
         except Exception:
-            start = text.find("{")
-            end = text.rfind("}")
+            start, end = text.find("{"), text.rfind("}")
             if start != -1 and end != -1 and end > start:
                 try:
-                    return json.loads(text[start : end + 1])
+                    return json.loads(text[start:end + 1])
                 except Exception:
                     pass
         return {"steps": [], "final_reply": None}
 
     def plan(self, user_text: str) -> Dict[str, Any]:
-        msgs = [
-            {"role": "system", "content": ROUTER_SYSTEM},
-            {"role": "user", "content": user_text},
-        ]
+        msgs = [{"role": "system", "content": ROUTER_SYSTEM},
+                {"role": "user", "content": user_text}]
         resp = self.client.chat.completions.create(
             model=self._router_model(),
             messages=msgs,
@@ -98,9 +103,10 @@ class Orchestrator:
             plan["steps"] = []
         return plan
 
-    # ---------------- helpers ----------------
+    # Helpers
 
     def _resolve_repo(self, plan_repo: Optional[str]) -> str:
+        """Return absolute repo path and update current_repo if provided."""
         base = Path(plan_repo).expanduser().resolve() if plan_repo else None
         if base is None:
             return str(Path(self.state.current_repo or Path.cwd()).resolve())
@@ -108,6 +114,7 @@ class Orchestrator:
         return str(base)
 
     def _abs_in_repo(self, repo_abs: str, path: str) -> str:
+        """Normalize a file path to live under the selected repo folder."""
         p = Path(path)
         if p.is_absolute():
             try:
@@ -141,6 +148,7 @@ class Orchestrator:
         return git
 
     async def _ensure_stats(self) -> LocalMCP | JsonRpcMCP:
+        """Prefer HTTP JSON-RPC (STATS_MCP_URL), else spawn via STDIO."""
         if self.state.stats and self.state.stats.connected:
             return self.state.stats
         url = os.getenv("STATS_MCP_URL")
@@ -149,9 +157,7 @@ class Orchestrator:
             await stats.connect()
             self.state.stats = stats  # type: ignore[assignment]
             return stats
-        # fallback: spawn via stdio (como ya lo tenías)
-        sp = os.getenv("STATS_MCP_PATH")
-        dp = os.getenv("STATS_DATA_PATH")
+        sp, dp = os.getenv("STATS_MCP_PATH"), os.getenv("STATS_DATA_PATH")
         if not sp or not dp:
             raise RuntimeError("Set STATS_MCP_URL or STATS_MCP_PATH/STATS_DATA_PATH in .secrets/.env")
         stats = LocalMCP.stats(sp, dp)
@@ -160,6 +166,7 @@ class Orchestrator:
         return stats
 
     async def _ensure_remote(self) -> RemoteMCP:
+        """Connect remote HTTP MCP using REMOTE_MCP_URL."""
         if self.state.remote and self.state.remote.connected:
             return self.state.remote
         url = os.getenv("REMOTE_MCP_URL")
@@ -172,23 +179,21 @@ class Orchestrator:
 
     @staticmethod
     def _extract_local_text(resp) -> str:
-        """Extract text from local MCP pydantic response (tools content)."""
+        """Extract text from SDK pydantic responses (resp.content[0].text)."""
         if getattr(resp, "content", None):
             blk = resp.content[0]
             return getattr(blk, "text", "") or str(blk)
         return ""
-    
+
     @staticmethod
     def _extract_any_text(resp) -> str:
-        """Return text from either a pydantic MCP response (.content) or a JSON-RPC dict."""
-        # pydantic-style (SDK): resp.content -> [{'text': '...'}]
+        """Extract text from either SDK response or JSON-RPC dict."""
         if hasattr(resp, "content"):
             try:
                 blk = resp.content[0]
                 return getattr(blk, "text", "") or str(blk)
             except Exception:
                 pass
-        # JSON-RPC style (dict): {'content': [{'type':'text','text':'...'}]}
         if isinstance(resp, dict):
             try:
                 items = resp.get("content", [])
@@ -200,7 +205,7 @@ class Orchestrator:
 
     @staticmethod
     def _extract_remote_text(resp_dict: Dict[str, Any]) -> str:
-        """Extract text from remote MCP HTTP response: {'content':[{'type':'text','text':'...'}]}"""
+        """Extract {'content':[{'type':'text','text':...}]} → 'text'."""
         try:
             items = resp_dict.get("content", [])
             if items and isinstance(items, list):
@@ -209,16 +214,9 @@ class Orchestrator:
             pass
         return ""
 
-    # ---------------- file/git ops ----------------
+    # File/Git ops
 
-    async def _fs_write(
-        self,
-        fs: LocalMCP,
-        repo_abs: str,
-        path: str,
-        content: str,
-        mode: str = "overwrite",
-    ):
+    async def _fs_write(self, fs: LocalMCP, repo_abs: str, path: str, content: str, mode: str = "overwrite"):
         write_tool = (
             await fs.find_tool(["write_file"])
             or await fs.find_tool(["write", "file"])
@@ -241,7 +239,6 @@ class Orchestrator:
                         current += "\n"
                     content = current + content
             except Exception:
-                # If reading fails, fall back to write-only append
                 pass
         return await fs.call_tool(write_tool, {"path": abs_path, "content": content})
 
@@ -258,19 +255,13 @@ class Orchestrator:
         return await git.call_tool(add_tool, {"repo_path": repo_abs, "files": files})
 
     async def _git_commit(self, git: LocalMCP, repo_abs: str, message: str):
-        commit_tool = await git.find_tool(["git_commit"]) or await git.find_tool(
-            ["commit"]
-        )
+        commit_tool = await git.find_tool(["git_commit"]) or await git.find_tool(["commit"])
         if not commit_tool:
             raise RuntimeError("Git MCP has no 'git_commit' tool")
-        return await git.call_tool(
-            commit_tool, {"repo_path": repo_abs, "message": message}
-        )
+        return await git.call_tool(commit_tool, {"repo_path": repo_abs, "message": message})
 
     async def _git_status(self, git: LocalMCP, repo_abs: str):
-        status_tool = await git.find_tool(["git_status"]) or await git.find_tool(
-            ["status"]
-        )
+        status_tool = await git.find_tool(["git_status"]) or await git.find_tool(["status"])
         if status_tool:
             return await git.call_tool(status_tool, {"repo_path": repo_abs})
         return None
@@ -278,12 +269,10 @@ class Orchestrator:
     async def _git_log(self, git: LocalMCP, repo_abs: str, max_count: int = 5):
         log_tool = await git.find_tool(["git_log"]) or await git.find_tool(["log"])
         if log_tool:
-            return await git.call_tool(
-                log_tool, {"repo_path": repo_abs, "max_count": int(max_count)}
-            )
+            return await git.call_tool(log_tool, {"repo_path": repo_abs, "max_count": int(max_count)})
         return None
 
-    # ---------------- execute plan ----------------
+    # Execute plan
 
     async def execute(self, plan: Dict[str, Any]) -> Tuple[str, List[str], List[str]]:
         repo_abs = self._resolve_repo(plan.get("repo_path"))
@@ -291,24 +280,21 @@ class Orchestrator:
         side: List[str] = []
         results: List[str] = []
 
-        need_fs = any(s.get("tool", "").startswith("fs.") for s in steps)
-        need_git = any(s.get("tool", "").startswith("git.") for s in steps)
+        need_fs   = any(s.get("tool", "").startswith("fs.") for s in steps)
+        need_git  = any(s.get("tool", "").startswith("git.") for s in steps)
         need_stats = any(s.get("tool", "").startswith("stats.") for s in steps)
         need_remote = any(s.get("tool", "").startswith("remote.") for s in steps)
 
-        fs = await self._ensure_fs(repo_abs) if need_fs else None
-        git = await self._ensure_git(repo_abs) if need_git else None
-        stats = await self._ensure_stats() if need_stats else None
-        remote = await self._ensure_remote() if need_remote else None
+        fs     = await self._ensure_fs(repo_abs)   if need_fs else None
+        git    = await self._ensure_git(repo_abs)  if need_git else None
+        stats  = await self._ensure_stats()        if need_stats else None
+        remote = await self._ensure_remote()       if need_remote else None
 
         for s in steps:
             t = s.get("tool", "")
 
-            # ---------- filesystem ----------
             if t == "fs.write":
-                path = s.get("path", "")
-                mode = s.get("mode", "overwrite")
-                content = s.get("content", "")
+                path, mode, content = s.get("path", ""), s.get("mode", "overwrite"), s.get("content", "")
                 await self._fs_write(fs, repo_abs, path, content, mode=mode)  # type: ignore[arg-type]
                 side.append(f"fs.write → {path}")
                 continue
@@ -320,12 +306,10 @@ class Orchestrator:
                     raise RuntimeError("Filesystem MCP has no 'read' tool")
                 abs_path = self._abs_in_repo(repo_abs, path)
                 resp = await fs.call_tool(read_tool, {"path": abs_path})  # type: ignore[union-attr]
-                text = self._extract_local_text(resp)
-                results.append(f"Contenido de {path}:\n{text}")
+                results.append(f"Contenido de {path}:\n{self._extract_local_text(resp)}")
                 side.append(f"fs.read → {path}")
                 continue
 
-            # ---------- git ----------
             if t == "git.init":
                 await self._git_init(git, repo_abs)  # type: ignore[arg-type]
                 side.append("git.init")
@@ -338,96 +322,81 @@ class Orchestrator:
                 continue
 
             if t == "git.commit":
-                message = s.get("message", "update via MCP")
-                await self._git_commit(git, repo_abs, message)  # type: ignore[arg-type]
-                side.append(f"git.commit → '{message}'")
+                msg = s.get("message", "update via MCP")
+                await self._git_commit(git, repo_abs, msg)  # type: ignore[arg-type]
+                side.append(f"git.commit → '{msg}'")
                 continue
 
             if t == "git.status":
                 resp = await self._git_status(git, repo_abs)  # type: ignore[arg-type]
                 if resp:
-                    text = self._extract_local_text(resp)
-                    results.append(f"git status:\n{text}")
+                    results.append(f"git status:\n{self._extract_local_text(resp)}")
                 side.append("git.status")
                 continue
 
             if t == "git.log":
-                max_count = int(s.get("max_count", 5))
-                resp = await self._git_log(git, repo_abs, max_count=max_count)  # type: ignore[arg-type]
+                n = int(s.get("max_count", 5))
+                resp = await self._git_log(git, repo_abs, max_count=n)  # type: ignore[arg-type]
                 if resp:
-                    text = self._extract_local_text(resp)
-                    results.append(f"git log (últimos {max_count}):\n{text}")
-                side.append(f"git.log → {max_count}")
+                    results.append(f"git log (últimos {n}):\n{self._extract_local_text(resp)}")
+                side.append(f"git.log → {n}")
                 continue
 
             if t == "log.tail":
                 p = Path("logs/mcp.jsonl")
                 if p.exists():
-                    tail = (
-                        p.read_text(encoding="utf-8")
-                        .strip()
-                        .splitlines()[-int(s.get("lines", 20)) :]
-                    )
+                    tail = p.read_text(encoding="utf-8").strip().splitlines()[-int(s.get("lines", 20)) :]
                     results.append("Últimas líneas del log MCP:\n" + "\n".join(tail))
                 else:
                     results.append("Log MCP vacío.")
                 side.append("log.tail")
                 continue
 
-            # ---------- stats (local MCP) ----------
+            # Stats (local MCP)
             if t == "stats.player_summary":
-                tname = await stats.find_tool(["player_summary"]) or "player_summary"  # type: ignore[union-attr]
-                resp = await stats.call_tool(tname, {"player": s.get("player", "")})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                name = (await stats.find_tool(["player_summary"])) or "player_summary"  # type: ignore[union-attr]
+                resp = await stats.call_tool(name, {"player": s.get("player", "")})     # type: ignore[union-attr]
+                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("stats.player_summary")
                 continue
 
             if t == "stats.top_scorers":
-                tname = await stats.find_tool(["top_scorers"]) or "top_scorers"  # type: ignore[union-attr]
-                resp = await stats.call_tool(tname, {"season": int(s.get("season", 0)), "n": int(s.get("n", 10))})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                name = (await stats.find_tool(["top_scorers"])) or "top_scorers"       # type: ignore[union-attr]
+                resp = await stats.call_tool(name, {"season": int(s.get("season", 0)), "n": int(s.get("n", 10))})  # type: ignore[union-attr]
+                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append(f"stats.top_scorers → {s.get('season')}")
                 continue
 
             if t == "stats.compare_players":
-                tname = await stats.find_tool(["compare_players"]) or "compare_players"  # type: ignore[union-attr]
-                resp = await stats.call_tool(
-                    tname,
-                    {
-                        "player_a": s.get("player_a", ""),
-                        "player_b": s.get("player_b", ""),
-                        "basis": s.get("basis", "per_game"),
-                    },
-                )  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                name = (await stats.find_tool(["compare_players"])) or "compare_players"  # type: ignore[union-attr]
+                resp = await stats.call_tool(name, {
+                    "player_a": s.get("player_a", ""),
+                    "player_b": s.get("player_b", ""),
+                    "basis": s.get("basis", "per_game"),
+                })  # type: ignore[union-attr]
+                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("stats.compare_players")
                 continue
 
             if t == "stats.team_summary":
-                tname = await stats.find_tool(["team_summary"]) or "team_summary"  # type: ignore[union-attr]
-                resp = await stats.call_tool(tname, {"season": int(s.get("season", 0)), "team": s.get("team", "")})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                name = (await stats.find_tool(["team_summary"])) or "team_summary"  # type: ignore[union-attr]
+                resp = await stats.call_tool(name, {"season": int(s.get("season", 0)), "team": s.get("team", "")})  # type: ignore[union-attr]
+                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("stats.team_summary")
                 continue
 
-            # ---------- remote (HTTP MCP in Cloud Run) ----------
+            # Remote (HTTP MCP in Cloud Run)
             if t == "remote.echo":
                 name = (await remote.find_tool(["echo"])) or "echo"  # type: ignore[union-attr]
                 resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("remote.echo")
                 continue
 
             if t == "remote.uppercase":
                 name = (await remote.find_tool(["uppercase"])) or "uppercase"  # type: ignore[union-attr]
                 resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
                 side.append("remote.uppercase")
                 continue
 
@@ -439,10 +408,7 @@ class Orchestrator:
                 side.append("remote.word_count")
                 continue
 
-            # ---------- fallback ----------
             side.append(f"(ignored unknown tool: {t})")
 
-        reply = (
-            plan.get("final_reply") or "Listo. He ejecutado las acciones solicitadas."
-        )
+        reply = plan.get("final_reply") or "Listo. He ejecutado las acciones solicitadas."
         return reply, side, results
