@@ -3,19 +3,18 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# El contexto de build será la carpeta remote_mcp/, así que
-# todo se copia relativo a esa carpeta.
+# The build context is the remote_mcp/ folder, so everything is copied relative to it.
 WORKDIR /app
 
-# Copiamos e instalamos dependencias
+# Install dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copiamos el código (server.py y cualquier __init__.py)
+# Copy application code (server.py and any __init__.py)
 COPY . .
 
-# Puerto para pruebas locales (Cloud Run inyecta $PORT)
+# Port for local testing (Cloud Run injects $PORT at runtime)
 EXPOSE 8000
 
-# Ejecutamos el servidor vía Python (lee $PORT internamente)
+# Start the HTTP MCP-like server (it reads $PORT internally)
 CMD ["python", "server.py"]
