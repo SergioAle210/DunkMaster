@@ -40,7 +40,7 @@ async def main():
 
     # Default repo = current working directory; the planner can override it
     default_repo = str(Path.cwd().resolve())
-    orch = Orchestrator(default_repo=default_repo)
+    orch = Orchestrator(default_repo=default_repo, autoclose=False)
 
     while True:
         user = Prompt.ask("[tú]")
