@@ -12,14 +12,13 @@ from dotenv import load_dotenv
 from dunkmaster.llm import LLMClient
 from dunkmaster.memory import Memory
 from dunkmaster.orchestrator import Orchestrator
+import threading, asyncio
 
-# --- env ---
 load_dotenv(dotenv_path=Path(".") / ".secrets" / ".env")
 
-# --- page config ---
 st.set_page_config(page_title="DunkMaster — ShAI", page_icon="🏀", layout="wide")
 
-# --- OKC styles + bubble layout (user -> right, bot -> left) ---
+# OKC styles + bubble layout (user -> right, bot -> left)
 st.markdown("""
 <style>
 .block-container { max-width: 1200px; padding-top: 1rem; padding-bottom: 3rem; }
@@ -52,7 +51,19 @@ h1, h2, h3, h4, h5 { color: #e2e8f0; }
 </style>
 """, unsafe_allow_html=True)
 
-# --- helpers ---
+# Helpers
+def _ensure_loop():
+    if "loop" not in st.session_state:
+        loop = asyncio.new_event_loop()
+        th = threading.Thread(target=loop.run_forever, daemon=True)
+        th.start()
+        st.session_state.loop = loop
+
+def run_coro(coro):
+    _ensure_loop()
+    fut = asyncio.run_coroutine_threadsafe(coro, st.session_state.loop)
+    return fut.result()
+
 def humanize_stats(text: str) -> str:
     if not text:
         return text
@@ -92,15 +103,15 @@ def render_msg(role: str, name: str, text: str):
         unsafe_allow_html=True,
     )
 
-# --- session state ---
+# Session state
 if "chat" not in st.session_state:
     st.session_state.chat = []  # [{role:'user'|'assistant', text:'...', results?, side?}]
 
-# NEW: persistent Memory in session_state
+# Persistent Memory in session_state
 if "memory" not in st.session_state:
     st.session_state.memory = Memory()
 
-# NEW: seed memory once from existing chat (solo si la memoria está vacía)
+# Seed memory once from existing chat (solo si la memoria está vacía)
 if not st.session_state.memory.messages and st.session_state.chat:
     for m in st.session_state.chat:
         if m["role"] == "user":
@@ -110,17 +121,31 @@ if not st.session_state.memory.messages and st.session_state.chat:
 
 mem = st.session_state.memory  # alias cómodo
 
-# --- header ---
+# Header
 st.title("ShAI — DunkMaster 🏀")
 st.caption("Tema OKC | Usuario: **Serch** · Bot: **ShAI**")
 
-# --- models + orchestrator ---
+# Models + orchestrator
 model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 llm = LLMClient(model=model)
 default_repo = str(Path.cwd().resolve())
-orch = Orchestrator(default_repo=default_repo)
+if "orch" not in st.session_state:
+    st.session_state.orch = Orchestrator(default_repo=default_repo, autoclose=False)
 
-# --- render history ---
+orch = st.session_state.orch
+
+with st.sidebar:
+    st.subheader("Sesión MCP")
+    if st.button("Cerrar conexiones MCP"):
+        try:
+            run_coro(orch.shutdown())
+            st.success("Conexiones MCP cerradas.")
+        except Exception as e:
+            st.error(f"Error al cerrar MCP: {e}")
+
+    st.caption("Usa este botón si notas procesos colgados o vas a reiniciar los servidores MCP.")
+
+# Render history
 for msg in st.session_state.chat:
     if msg["role"] == "user":
         render_msg("user", "Serch", msg["text"])
@@ -137,10 +162,19 @@ for msg in st.session_state.chat:
                     for s in msg["side"]:
                         st.write(f"- {s}")
 
-# --- input ---
+if "_last_exec_key" not in st.session_state:
+    st.session_state._last_exec_key = None
+
+# Input
 prompt = st.chat_input("Escribe tu mensaje…")
 if prompt:
-    # pinta tu mensaje (derecha) y guarda en memoria persistente
+    exec_key = (prompt, len(st.session_state.chat))
+
+    if st.session_state._last_exec_key == exec_key:
+        st.stop()
+
+    st.session_state._last_exec_key = exec_key
+
     st.session_state.chat.append({"role": "user", "text": prompt})
     mem.add_user(prompt)
     render_msg("user", "Serch", prompt)
@@ -149,22 +183,27 @@ if prompt:
 
     try:
         if plan.get("steps"):
-            reply, side, results = asyncio.run(orch.execute(plan))
-            mem.add_assistant(reply)  # <- guarda la respuesta en memoria
+            reply, side, results = run_coro(orch.execute(plan))
+            mem.add_assistant(reply)
             st.session_state.chat.append(
                 {"role": "assistant", "text": reply, "results": results, "side": side}
             )
             render_msg("assistant", "ShAI", reply)
-            if results or side:
+
+            has_results = any(bool(r) for r in (results or []))
+            has_side = any(bool(s) for s in (side or []))
+            if has_results or has_side:
                 with st.expander("Ver detalles de ejecución (MCP)", expanded=False):
-                    if results:
+                    if has_results:
                         st.markdown("**Resultados:**")
                         for r in results:
-                            st.code(r)
-                    if side:
+                            if r:
+                                st.code(r)
+                    if has_side:
                         st.markdown("**Herramientas llamadas:**")
                         for s in side:
-                            st.write(f"- {s}")
+                            if s:
+                                st.write(f"- {s}")
         else:
             # chat puro con contexto
             answer = llm.ask(mem.window())
@@ -177,5 +216,4 @@ if prompt:
         st.session_state.chat.append({"role": "assistant", "text": err})
         render_msg("assistant", "ShAI", err)
 
-# NEW: re-asignar (por claridad; Streamlit guarda el objeto por referencia)
 st.session_state.memory = mem
