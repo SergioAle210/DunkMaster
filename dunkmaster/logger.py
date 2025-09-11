@@ -10,6 +10,7 @@ import json
 import time
 import os
 from typing import Dict, Any
+from datetime import datetime
 
 LOG_PATH = os.getenv("MCP_LOG_PATH", "logs/mcp.jsonl")
 
@@ -21,7 +22,11 @@ def log_mcp(event_type: str, payload: Dict[str, Any]) -> None:
     os.makedirs(dirpath, exist_ok=True)
 
     # Minimal, timestamped entry; keep keys flat for easy tail/grep.
-    entry = {"ts": time.time(), "type": event_type, **payload}
+    entry = {
+        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "type": event_type,
+        **payload
+    }
 
     # Append as a single JSON line (UTF-8, no ASCII escaping).
     with open(LOG_PATH, "a", encoding="utf-8") as f:
