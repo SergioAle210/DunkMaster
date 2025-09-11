@@ -87,12 +87,14 @@ class OrchestratorState:
     remote: Optional[RemoteMCP] = None
 
 
+
 class Orchestrator:
     """Plans with OpenAI and executes steps against MCP servers."""
-    def __init__(self, default_repo: Optional[str] = None):
+    def __init__(self, default_repo: Optional[str] = None, autoclose: bool = True):
         self.client = OpenAI()
         self.state = OrchestratorState(current_repo=default_repo)
         self.text_llm = LLMClient(model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"))
+        self.autoclose = autoclose
 
     # Planning
 
@@ -286,6 +288,28 @@ class Orchestrator:
                 return last_output or ""
             return aliases.get(key, "")
         return pattern.sub(repl, template)
+    
+    @staticmethod
+    def _looks_like_error(txt: str) -> bool:
+        if not txt:
+            return False
+        t = txt.strip().lower()
+        return (
+            t.startswith("error:") or
+            "enoent" in t or
+            "no such file or directory" in t
+        )
+    
+    @staticmethod
+    def _normalize_block(s: str) -> str:
+        if not s:
+            return ""
+        s = s.replace("\r\n", "\n")
+        lines = [ln.rstrip() for ln in s.splitlines()]
+        out = "\n".join(lines).strip()
+        while "\n\n\n" in out:
+            out = out.replace("\n\n\n", "\n\n")
+        return out.lower()
 
     # File/Git ops
 
@@ -297,23 +321,38 @@ class Orchestrator:
         )
         if not write_tool:
             raise RuntimeError("Filesystem MCP has no 'write' tool")
+
         abs_path = self._abs_in_repo(repo_abs, path)
-        if mode == "append":
+
+        current = ""
+        read_tool = (
+            await fs.find_tool(["read_file"])
+            or await fs.find_tool(["read", "file"])
+            or await fs.find_tool(["read"])
+        )
+        if read_tool:
             try:
-                read_tool = (
-                    await fs.find_tool(["read_file"])
-                    or await fs.find_tool(["read", "file"])
-                    or await fs.find_tool(["read"])
-                )
-                if read_tool:
-                    cur = await fs.call_tool(read_tool, {"path": abs_path})
-                    current = self._extract_local_text(cur)
-                    if current and not current.endswith("\n"):
-                        current += "\n"
-                    content = current + content
+                cur = await fs.call_tool(read_tool, {"path": abs_path})
+                maybe = self._extract_local_text(cur) or ""
+                current = "" if self._looks_like_error(maybe) else maybe
             except Exception:
-                pass
-        return await fs.call_tool(write_tool, {"path": abs_path, "content": content})
+                current = ""
+
+        norm_current = self._normalize_block(current)
+        norm_new     = self._normalize_block(content or "")
+
+        if mode == "append":
+            if norm_new and norm_new in norm_current:
+                return {"skipped": True, "reason": "duplicate_append_block"}
+            if current and not current.endswith("\n"):
+                current += "\n"
+            content_to_write = current + (content or "")
+            return await fs.call_tool(write_tool, {"path": abs_path, "content": content_to_write})
+
+        if norm_current == norm_new:
+            return {"skipped": True, "reason": "identical_overwrite"}
+
+        return await fs.call_tool(write_tool, {"path": abs_path, "content": content or ""})
 
     async def _git_init(self, git: LocalMCP, repo_abs: str):
         init_tool = await git.find_tool(["git_init"]) or await git.find_tool(["init"])
@@ -344,6 +383,30 @@ class Orchestrator:
         if log_tool:
             return await git.call_tool(log_tool, {"repo_path": repo_abs, "max_count": int(max_count)})
         return None
+
+    async def shutdown(self):
+        """Cerrar conexiones MCP abiertas (para Streamlit: llamarlo desde un botón)."""
+        try:
+            if self.state.fs and hasattr(self.state.fs, "close"):
+                await self.state.fs.close()
+        except Exception:
+            pass
+        try:
+            if self.state.git and hasattr(self.state.git, "close"):
+                await self.state.git.close()
+        except Exception:
+            pass
+        try:
+            if self.state.stats and hasattr(self.state.stats, "close"):
+                await self.state.stats.close()
+        except Exception:
+            pass
+        try:
+            if self.state.remote and hasattr(self.state.remote, "disconnect"):
+                await self.state.remote.disconnect()
+        except Exception:
+            pass
+        self.state.fs = self.state.git = self.state.stats = self.state.remote = None
 
     # Execute plan
 
@@ -560,25 +623,27 @@ class Orchestrator:
 
             reply = plan.get("final_reply") or "Listo. He ejecutado las acciones solicitadas."
             return reply, side, results
+        
         finally:
-            try:
-                if fs and hasattr(fs, "close"):
-                    await fs.close()
-            except Exception:
-                pass
-            try:
-                if git and hasattr(git, "close"):
-                    await git.close()
-            except Exception:
-                pass
-            try:
-                if stats and hasattr(stats, "close"):
-                    await stats.close()
-            except Exception:
-                pass
-            try:
-                if remote and hasattr(remote, "disconnect"):
-                    await remote.disconnect()
-            except Exception:
-                pass
-            self.state.fs = self.state.git = self.state.stats = self.state.remote = None
+            if self.autoclose:
+                try:
+                    if fs and hasattr(fs, "close"):
+                        await fs.close()
+                except Exception:
+                    pass
+                try:
+                    if git and hasattr(git, "close"):
+                        await git.close()
+                except Exception:
+                    pass
+                try:
+                    if stats and hasattr(stats, "close"):
+                        await stats.close()
+                except Exception:
+                    pass
+                try:
+                    if remote and hasattr(remote, "disconnect"):
+                        await remote.disconnect()
+                except Exception:
+                    pass
+                self.state.fs = self.state.git = self.state.stats = self.state.remote = None
