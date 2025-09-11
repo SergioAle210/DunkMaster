@@ -451,7 +451,7 @@ class Orchestrator:
                 # Free-form LLM generation step
                 if t == "llm.generate":
                     raw_prompt = s.get("prompt","")
-                    prompt = self._render_template(raw_prompt, last_output, aliases)
+                    prompt = self._render_template(raw_prompt, aliases, last_output)
                     text = self.text_llm.generate(prompt, system=SUMMARIZER_SYSTEM)
                     if s.get("as"):
                         aliases[s["as"]] = text
