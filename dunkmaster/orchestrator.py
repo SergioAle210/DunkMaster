@@ -237,7 +237,45 @@ class Orchestrator:
             pass
         return ""
 
-    # --- dentro de Orchestrator ---
+    def _coerce_steps(self, steps_raw: Any) -> List[Dict[str, Any]]:
+        """
+        Make 'steps' robust:
+        - If it's a JSON string, try json.loads.
+        - If it's a dict of numbered keys, convert to list ordered by key.
+        - If it's already a list, keep only dict elements.
+        - Else return [].
+        """
+        try:
+            if isinstance(steps_raw, str):
+                # e.g. steps: "[{...},{...}]"
+                loaded = json.loads(steps_raw)
+                steps_raw = loaded
+        except Exception:
+            return []
+
+        if isinstance(steps_raw, dict):
+            # e.g. {"0": {...}, "1": {...}}
+            try:
+                # order by numeric key if possible
+                items = sorted(steps_raw.items(), key=lambda kv: int(kv[0]))
+            except Exception:
+                items = list(steps_raw.items())
+            return [v for _, v in items if isinstance(v, dict)]
+
+        if isinstance(steps_raw, list):
+            return [x for x in steps_raw if isinstance(x, dict)]
+
+        return []
+
+    def _normalize_plan(self, plan: Dict[str, Any]) -> Dict[str, Any]:
+        """Ensure plan has the expected shape."""
+        plan = dict(plan or {})
+        plan["steps"] = self._coerce_steps(plan.get("steps", []))
+        if "final_reply" not in plan or not isinstance(plan["final_reply"], str):
+            plan["final_reply"] = None
+        return plan
+
+    # Templating helpers
 
     def _render_template(self, template: str, aliases: Dict[str, str], last_output: Optional[str]) -> str:
         """Replace {{alias}} and {{last_output}} in strings."""
@@ -310,6 +348,7 @@ class Orchestrator:
     # Execute plan
 
     async def execute(self, plan: Dict[str, Any]) -> Tuple[str, List[str], List[str]]:
+        plan = self._normalize_plan(plan)
         repo_abs = self._resolve_repo(plan.get("repo_path"))
         steps = plan.get("steps", [])
         side: List[str] = []
@@ -322,17 +361,21 @@ class Orchestrator:
 
         fs = git = stats = remote = None
 
+        aliases: Dict[str, str] = {}
+        last_output: Optional[str] = None
+
         try:
             fs     = await self._ensure_fs(repo_abs)   if need_fs else None
             git    = await self._ensure_git(repo_abs)  if need_git else None
             stats  = await self._ensure_stats()        if need_stats else None
             remote = await self._ensure_remote()       if need_remote else None
 
-            aliases: Dict[str, str] = {}
-            last_output: Optional[str] = None
-
             for s in steps:
-                t = s.get("tool", "")
+                if not isinstance(s, dict):
+                    side.append(f"(ignored malformed step: {s!r})")
+                    continue
+
+                t = s.get("tool", "") or ""
 
                 if t == "fs.write":
                     path, mode, content = s.get("path", ""), s.get("mode", "overwrite"), s.get("content", "")
@@ -538,8 +581,4 @@ class Orchestrator:
                     await remote.disconnect()
             except Exception:
                 pass
-            # Limpia el estado para evitar clientes “huérfanos” entre ejecuciones
-            self.state.fs = None
-            self.state.git = None
-            self.state.stats = None
-            self.state.remote = None
+            self.state.fs = self.state.git = self.state.stats = self.state.remote = None
