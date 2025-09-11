@@ -19,7 +19,7 @@ import re
 
 from openai import OpenAI
 from dunkmaster.mcp_client import LocalMCP, RemoteMCP, JsonRpcMCP
-from dunkmaster.llm import LLMClient
+from dunkmaster.llm import LLMClient, SUMMARIZER_SYSTEM
 
 # System prompt for the planner: always return a strict JSON plan.
 ROUTER_SYSTEM = """
@@ -69,6 +69,12 @@ Example (save a generated summary):
   ],
   "final_reply":"Listo, dejé el resumen en README.md."
 }
+
+- After any stats.* step, if the user asked to “explain”, “resume”, “in simple words” o similar, add:
+{"tool":"llm.generate","prompt":"Explain the following information in simple language for someone new to basketball. Translate the acronyms. Text to explain:\n\n{{last_output}}","as":"exp"}
+and then write it with fs.write using {{exp}}.
+
+When adding llm.generate, always include "as": "<alias>", then use {{alias}} in fs.write
 """
 
 
@@ -86,6 +92,7 @@ class Orchestrator:
     def __init__(self, default_repo: Optional[str] = None):
         self.client = OpenAI()
         self.state = OrchestratorState(current_repo=default_repo)
+        self.text_llm = LLMClient(model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"))
 
     # Planning
 
@@ -242,30 +249,6 @@ class Orchestrator:
             return aliases.get(key, "")
         return pattern.sub(repl, template)
 
-    def _llm_generate(self, prompt: str) -> str:
-        """
-        Free-form generator step. Spanish, amable, y con abreviaturas de basket expandidas.
-        Usa el mismo cliente OpenAI que el planner.
-        """
-        msgs = [
-            {"role": "system",
-            "content": (
-                "Eres ShAI. Escribe en español, claro y conciso, usando markdown cuando ayude. "
-                "Si hay abreviaturas comunes de baloncesto, expándelas: "
-                "pts→puntos, ast→asistencias, trb/reb→rebotes, stl→robos, blk→tapones, "
-                "fg%→porcentaje de campo, 3p%→porcentaje de triples, ORtg→rating ofensivo, "
-                "DRtg→rating defensivo, Net→neto. Evita jerga muy técnica si no es necesaria."
-            )},
-            {"role": "user", "content": prompt},
-        ]
-        resp = self.client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
-            messages=msgs,
-            temperature=0.2,
-        )
-        return resp.choices[0].message.content or ""
-
-
     # File/Git ops
 
     async def _fs_write(self, fs: LocalMCP, repo_abs: str, path: str, content: str, mode: str = "overwrite"):
@@ -337,197 +320,226 @@ class Orchestrator:
         need_stats = any(s.get("tool", "").startswith("stats.") for s in steps)
         need_remote = any(s.get("tool", "").startswith("remote.") for s in steps)
 
-        fs     = await self._ensure_fs(repo_abs)   if need_fs else None
-        git    = await self._ensure_git(repo_abs)  if need_git else None
-        stats  = await self._ensure_stats()        if need_stats else None
-        remote = await self._ensure_remote()       if need_remote else None
+        fs = git = stats = remote = None
 
-        aliases: Dict[str, str] = {}
-        last_output: Optional[str] = None
+        try:
+            fs     = await self._ensure_fs(repo_abs)   if need_fs else None
+            git    = await self._ensure_git(repo_abs)  if need_git else None
+            stats  = await self._ensure_stats()        if need_stats else None
+            remote = await self._ensure_remote()       if need_remote else None
 
-        for s in steps:
-            t = s.get("tool", "")
+            aliases: Dict[str, str] = {}
+            last_output: Optional[str] = None
 
-            if t == "fs.write":
-                path, mode, content = s.get("path", ""), s.get("mode", "overwrite"), s.get("content", "")
-                # Render placeholders antes de escribir
-                content = self._render_template(content, aliases, last_output)
-                await self._fs_write(fs, repo_abs, path, content, mode=mode)  # type: ignore[arg-type]
-                side.append(f"fs.write → {path}")
-                # Si este paso tiene alias, guarda exactamente lo que se escribió
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = content
-                    last_output = content
-                continue
+            for s in steps:
+                t = s.get("tool", "")
 
-            if t == "fs.read":
-                path = s.get("path", "")
-                read_tool = await fs.find_tool(["read_file"]) or await fs.find_tool(["read", "file"]) or await fs.find_tool(["read"])  # type: ignore[union-attr]
-                if not read_tool:
-                    raise RuntimeError("Filesystem MCP has no 'read' tool")
-                abs_path = self._abs_in_repo(repo_abs, path)
-                resp = await fs.call_tool(read_tool, {"path": abs_path})  # type: ignore[union-attr]
-                raw = self._extract_local_text(resp)
-                results.append(f"Contenido de {path}:\n{raw}")
-                side.append(f"fs.read → {path}")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = raw
-                last_output = raw
-                continue
+                if t == "fs.write":
+                    path, mode, content = s.get("path", ""), s.get("mode", "overwrite"), s.get("content", "")
+                    # Render placeholders antes de escribir
+                    content = self._render_template(content, aliases, last_output)
+                    await self._fs_write(fs, repo_abs, path, content, mode=mode)  # type: ignore[arg-type]
+                    side.append(f"fs.write → {path}")
+                    # Si este paso tiene alias, guarda exactamente lo que se escribió
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = content
+                        last_output = content
+                    continue
 
-            if t == "git.init":
-                await self._git_init(git, repo_abs)  # type: ignore[arg-type]
-                side.append("git.init")
-                continue
+                if t == "fs.read":
+                    path = s.get("path", "")
+                    read_tool = await fs.find_tool(["read_file"]) or await fs.find_tool(["read", "file"]) or await fs.find_tool(["read"])  # type: ignore[union-attr]
+                    if not read_tool:
+                        raise RuntimeError("Filesystem MCP has no 'read' tool")
+                    abs_path = self._abs_in_repo(repo_abs, path)
+                    resp = await fs.call_tool(read_tool, {"path": abs_path})  # type: ignore[union-attr]
+                    raw = self._extract_local_text(resp)
+                    results.append(f"Contenido de {path}:\n{raw}")
+                    side.append(f"fs.read → {path}")
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = raw
+                    last_output = raw
+                    continue
 
-            if t == "git.add":
-                files = s.get("files", [])
-                await self._git_add(git, repo_abs, files)  # type: ignore[arg-type]
-                side.append(f"git.add → {', '.join(files)}")
-                continue
+                if t == "git.init":
+                    await self._git_init(git, repo_abs)  # type: ignore[arg-type]
+                    side.append("git.init")
+                    continue
 
-            if t == "git.commit":
-                msg = s.get("message", "update via MCP")
-                await self._git_commit(git, repo_abs, msg)  # type: ignore[arg-type]
-                side.append(f"git.commit → '{msg}'")
-                continue
+                if t == "git.add":
+                    files = s.get("files", [])
+                    await self._git_add(git, repo_abs, files)  # type: ignore[arg-type]
+                    side.append(f"git.add → {', '.join(files)}")
+                    continue
 
-            if t == "git.status":
-                resp = await self._git_status(git, repo_abs)  # type: ignore[arg-type]
-                if resp:
-                    results.append(f"git status:\n{self._extract_local_text(resp)}")
-                side.append("git.status")
-                continue
+                if t == "git.commit":
+                    msg = s.get("message", "update via MCP")
+                    await self._git_commit(git, repo_abs, msg)  # type: ignore[arg-type]
+                    side.append(f"git.commit → '{msg}'")
+                    continue
 
-            if t == "git.log":
-                n = int(s.get("max_count", 5))
-                resp = await self._git_log(git, repo_abs, max_count=n)  # type: ignore[arg-type]
-                if resp:
-                    results.append(f"git log (últimos {n}):\n{self._extract_local_text(resp)}")
-                side.append(f"git.log → {n}")
-                continue
+                if t == "git.status":
+                    resp = await self._git_status(git, repo_abs)  # type: ignore[arg-type]
+                    if resp:
+                        results.append(f"git status:\n{self._extract_local_text(resp)}")
+                    side.append("git.status")
+                    continue
 
-            if t == "log.tail":
-                p = Path("logs/mcp.jsonl")
-                if p.exists():
-                    tail = p.read_text(encoding="utf-8").strip().splitlines()[-int(s.get("lines", 20)) :]
-                    results.append("Últimas líneas del log MCP:\n" + "\n".join(tail))
-                else:
-                    results.append("Log MCP vacío.")
-                side.append("log.tail")
-                continue
+                if t == "git.log":
+                    n = int(s.get("max_count", 5))
+                    resp = await self._git_log(git, repo_abs, max_count=n)  # type: ignore[arg-type]
+                    if resp:
+                        results.append(f"git log (últimos {n}):\n{self._extract_local_text(resp)}")
+                    side.append(f"git.log → {n}")
+                    continue
 
-            # Free-form LLM generation step
-            if t == "llm.generate":
-                prompt = s.get("prompt", "")
-                text = self._llm_generate(prompt)
-                results.append(text)
-                side.append("llm.generate")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = text
-                last_output = text
-                continue
+                if t == "log.tail":
+                    p = Path("logs/mcp.jsonl")
+                    if p.exists():
+                        tail = p.read_text(encoding="utf-8").strip().splitlines()[-int(s.get("lines", 20)) :]
+                        results.append("Últimas líneas del log MCP:\n" + "\n".join(tail))
+                    else:
+                        results.append("Log MCP vacío.")
+                    side.append("log.tail")
+                    continue
 
-            # Stats (local MCP)
-            if t == "stats.player_summary":
-                name = (await stats.find_tool(["player_summary"])) or "player_summary"  # type: ignore[union-attr]
-                resp = await stats.call_tool(name, {"player": s.get("player", "")})     # type: ignore[union-attr]
-                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
-                results.append(txt)
-                side.append("stats.player_summary")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = txt
-                last_output = txt
-                continue
+                # Free-form LLM generation step
+                if t == "llm.generate":
+                    raw_prompt = s.get("prompt","")
+                    prompt = self._render_template(raw_prompt, last_output, aliases)
+                    text = self.text_llm.generate(prompt, system=SUMMARIZER_SYSTEM)
+                    if s.get("as"):
+                        aliases[s["as"]] = text
+                    last_output = text
+                    results.append(text)
+                    side.append("llm.generate")
+                    continue
 
-            if t == "stats.top_scorers":
-                name = (await stats.find_tool(["top_scorers"])) or "top_scorers"  # type: ignore[union-attr]
-                resp = await stats.call_tool(name, {
-                    "season": int(s.get("season", 0)),
-                    "n": int(s.get("n", 10))
-                })  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
-                results.append(txt)
-                side.append(f"stats.top_scorers → {s.get('season')}")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = txt
-                last_output = txt
-                continue
+                # Stats (local MCP)
+                if t == "stats.player_summary":
+                    name = (await stats.find_tool(["player_summary"])) or "player_summary"  # type: ignore[union-attr]
+                    resp = await stats.call_tool(name, {"player": s.get("player", "")})     # type: ignore[union-attr]
+                    txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                    results.append(txt)
+                    side.append("stats.player_summary")
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = txt
+                    last_output = txt
+                    continue
 
-            if t == "stats.compare_players":
-                name = (await stats.find_tool(["compare_players"])) or "compare_players"  # type: ignore[union-attr]
-                resp = await stats.call_tool(name, {
-                    "player_a": s.get("player_a", ""),
-                    "player_b": s.get("player_b", ""),
-                    "basis": s.get("basis", "per_game"),
-                })  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
-                results.append(txt)
-                side.append("stats.compare_players")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = txt
-                last_output = txt
-                continue
+                if t == "stats.top_scorers":
+                    name = (await stats.find_tool(["top_scorers"])) or "top_scorers"  # type: ignore[union-attr]
+                    resp = await stats.call_tool(name, {
+                        "season": int(s.get("season", 0)),
+                        "n": int(s.get("n", 10))
+                    })  # type: ignore[union-attr]
+                    txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                    results.append(txt)
+                    side.append(f"stats.top_scorers → {s.get('season')}")
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = txt
+                    last_output = txt
+                    continue
 
-            if t == "stats.team_summary":
-                name = (await stats.find_tool(["team_summary"])) or "team_summary"  # type: ignore[union-attr]
-                resp = await stats.call_tool(name, {
-                    "season": int(s.get("season", 0)),
-                    "team": s.get("team", "")
-                })  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
-                results.append(txt)
-                side.append("stats.team_summary")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = txt
-                last_output = txt
-                continue
+                if t == "stats.compare_players":
+                    name = (await stats.find_tool(["compare_players"])) or "compare_players"  # type: ignore[union-attr]
+                    resp = await stats.call_tool(name, {
+                        "player_a": s.get("player_a", ""),
+                        "player_b": s.get("player_b", ""),
+                        "basis": s.get("basis", "per_game"),
+                    })  # type: ignore[union-attr]
+                    txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                    results.append(txt)
+                    side.append("stats.compare_players")
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = txt
+                    last_output = txt
+                    continue
 
-            # Remote (HTTP MCP in Cloud Run)
-            if t == "remote.echo":
-                name = (await remote.find_tool(["echo"])) or "echo"  # type: ignore[union-attr]
-                resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt)
-                side.append("remote.echo")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = txt
-                last_output = txt
-                continue
+                if t == "stats.team_summary":
+                    name = (await stats.find_tool(["team_summary"])) or "team_summary"  # type: ignore[union-attr]
+                    resp = await stats.call_tool(name, {
+                        "season": int(s.get("season", 0)),
+                        "team": s.get("team", "")
+                    })  # type: ignore[union-attr]
+                    txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                    results.append(txt)
+                    side.append("stats.team_summary")
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = txt
+                    last_output = txt
+                    continue
 
-            if t == "remote.uppercase":
-                name = (await remote.find_tool(["uppercase"])) or "uppercase"  # type: ignore[union-attr]
-                resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append(txt)
-                side.append("remote.uppercase")
-                as_alias = s.get("as")
-                if as_alias:
-                    aliases[as_alias] = txt
-                last_output = txt
-                continue
+                # Remote (HTTP MCP in Cloud Run)
+                if t == "remote.echo":
+                    name = (await remote.find_tool(["echo"])) or "echo"  # type: ignore[union-attr]
+                    resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
+                    txt = self._extract_any_text(resp)
+                    results.append(txt)
+                    side.append("remote.echo")
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = txt
+                    last_output = txt
+                    continue
 
-            if t == "remote.word_count":
-                name = (await remote.find_tool(["word_count"])) or "word_count"  # type: ignore[union-attr]
-                resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                txt = self._extract_any_text(resp)
-                results.append("word_count=" + txt if txt else "word_count=?")
-                side.append("remote.word_count")
-                as_alias = s.get("as")
-                if as_alias and txt is not None:
-                    aliases[as_alias] = txt
-                last_output = txt
-                continue
+                if t == "remote.uppercase":
+                    name = (await remote.find_tool(["uppercase"])) or "uppercase"  # type: ignore[union-attr]
+                    resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
+                    txt = self._extract_any_text(resp)
+                    results.append(txt)
+                    side.append("remote.uppercase")
+                    as_alias = s.get("as")
+                    if as_alias:
+                        aliases[as_alias] = txt
+                    last_output = txt
+                    continue
 
-            side.append(f"(ignored unknown tool: {t})")
+                if t == "remote.word_count":
+                    name = (await remote.find_tool(["word_count"])) or "word_count"  # type: ignore[union-attr]
+                    resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
+                    txt = self._extract_any_text(resp)
+                    results.append("word_count=" + txt if txt else "word_count=?")
+                    side.append("remote.word_count")
+                    as_alias = s.get("as")
+                    if as_alias and txt is not None:
+                        aliases[as_alias] = txt
+                    last_output = txt
+                    continue
 
-        reply = plan.get("final_reply") or "Listo. He ejecutado las acciones solicitadas."
-        return reply, side, results
+                side.append(f"(ignored unknown tool: {t})")
+
+            reply = plan.get("final_reply") or "Listo. He ejecutado las acciones solicitadas."
+            return reply, side, results
+        finally:
+            try:
+                if fs and hasattr(fs, "close"):
+                    await fs.close()
+            except Exception:
+                pass
+            try:
+                if git and hasattr(git, "close"):
+                    await git.close()
+            except Exception:
+                pass
+            try:
+                if stats and hasattr(stats, "close"):
+                    await stats.close()
+            except Exception:
+                pass
+            try:
+                if remote and hasattr(remote, "disconnect"):
+                    await remote.disconnect()
+            except Exception:
+                pass
+            # Limpia el estado para evitar clientes “huérfanos” entre ejecuciones
+            self.state.fs = None
+            self.state.git = None
+            self.state.stats = None
+            self.state.remote = None
