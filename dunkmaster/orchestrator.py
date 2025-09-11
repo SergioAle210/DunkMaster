@@ -14,47 +14,63 @@ import json
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 import os
+import re
+
 
 from openai import OpenAI
 from dunkmaster.mcp_client import LocalMCP, RemoteMCP, JsonRpcMCP
+from dunkmaster.llm import LLMClient
 
 # System prompt for the planner: always return a strict JSON plan.
-ROUTER_SYSTEM = (
-    "You are an action planner for a developer assistant that can call these MCP servers:\n"
-    "- filesystem MCP (root = repo_path) for reading/writing files\n"
-    "- git MCP (repository = repo_path) for staging/committing/log/status\n"
-    "- stats MCP (local NBA CSV analytics)\n"
-    "- remote MCP (HTTP in the cloud) with tools: echo, uppercase, word_count\n\n"
-    "Convert the user's natural-language request (Spanish or English) into a STRICT JSON plan.\n"
-    "Always return only a JSON object; no extra text. Schema:\n"
-    "{\n"
-    '  "repo_path": "<optional absolute or relative path; omit to keep current>",\n'
-    '  "steps": [\n'
-    '    {"tool":"fs.write","path":"README.md","mode":"append|overwrite","content":"..."},\n'
-    '    {"tool":"fs.read","path":"README.md"},\n'
-    '    {"tool":"git.init"},\n'
-    '    {"tool":"git.add","files":["README.md"]},\n'
-    '    {"tool":"git.commit","message":"docs: update README"},\n'
-    '    {"tool":"git.status"},\n'
-    '    {"tool":"git.log","max_count":5},\n'
-    '    {"tool":"log.tail","lines":20},\n'
-    '    {"tool":"stats.player_summary","player":"Michael Jordan"},\n'
-    '    {"tool":"stats.top_scorers","season":1996,"n":10},\n'
-    '    {"tool":"stats.compare_players","player_a":"Michael Jordan","player_b":"LeBron James","basis":"per_36"},\n'
-    '    {"tool":"stats.team_summary","season":1996,"team":"Chicago Bulls"},\n'
-    '    {"tool":"remote.uppercase","text":"Go Bulls"},\n'
-    '    {"tool":"remote.echo","text":"Hola desde la nube"},\n'
-    '    {"tool":"remote.word_count","text":"esta es una frase"}\n'
-    "  ],\n"
-    '  "final_reply": "one-paragraph friendly response to the user (Spanish)."\n'
-    "}\n\n"
-    "Rules:\n"
-    "- If the user says 'add a line to README', use fs.write with mode='append'.\n"
-    "- Commit ONLY if the user asks to commit (e.g., 'haz commit', 'guárdalo en git'). Otherwise skip commit.\n"
-    "- When a repo is mentioned, set repo_path; else leave it empty to keep current.\n"
-    "- Prefer short, specific plans (1–4 steps). Avoid extra work.\n"
-    "- If the request is purely informational (no file/git/log/stat/remote action), return steps: [].\n"
-)
+ROUTER_SYSTEM = """
+You are an action planner for a developer assistant that can call these MCP servers:
+- filesystem MCP (root = repo_path) for reading/writing files
+- git MCP (repository = repo_path) for staging/committing/log/status
+- stats MCP (local NBA CSV analytics)
+- remote MCP (HTTP in the cloud) with tools: echo, uppercase, word_count
+
+Convert the user's natural-language request (Spanish or English) into a STRICT JSON plan.
+Always return only a JSON object; no extra text. Schema:
+{
+  "repo_path": "<optional absolute or relative path; omit to keep current>",
+  "steps": [
+    {"tool":"fs.write","path":"README.md","mode":"append|overwrite","content":"..."},
+    {"tool":"fs.read","path":"README.md"},
+    {"tool":"git.init"},
+    {"tool":"git.add","files":["README.md"]},
+    {"tool":"git.commit","message":"docs: update README"},
+    {"tool":"git.status"},
+    {"tool":"git.log","max_count":5},
+    {"tool":"log.tail","lines":20},
+    {"tool":"stats.player_summary","player":"Michael Jordan","as":"mj"},
+    {"tool":"stats.team_summary","season":1996,"team":"Chicago Bulls","as":"team96"},
+    {"tool":"remote.uppercase","text":"Go Bulls","as":"shout"},
+    {"tool":"llm.generate","prompt":"Resume the Chicago Bulls 1996 season in 6 lines (Spanish).","as":"bulls96"}
+  ],
+  "final_reply": "one-paragraph friendly response to the user (Spanish)."
+}
+
+Rules:
+- If the user says 'add a line to README', use fs.write with mode='append'.
+- Commit ONLY if the user asks to commit (e.g., 'haz commit', 'guárdalo en git'). Otherwise skip commit.
+- When a repo is mentioned, set repo_path; else leave it empty to keep current.
+- Prefer short, specific plans (1–4 steps). Avoid extra work.
+- If the request is informational only, return steps: [].
+- Use "as" to ALIAS the textual output of a step. Later, reference it with {{alias}} in fs.write content.
+- You may also use {{last_output}} to insert the most recent step's text output.
+- If the user asks for narrative/summary/text not tied to a specific stats/remote tool, add a step {"tool":"llm.generate","prompt":"...","as":"..."} and then write it with fs.write using {{that_alias}}.
+
+Example (save a generated summary):
+{
+  "repo_path":"demo-repo",
+  "steps":[
+    {"tool":"llm.generate","prompt":"Resume la carrera de Michael Jordan en 6 líneas (markdown)","as":"mj"},
+    {"tool":"fs.write","path":"README.md","mode":"append","content":"## Resumen MJ\\n\\n{{mj}}"}
+  ],
+  "final_reply":"Listo, dejé el resumen en README.md."
+}
+"""
+
 
 @dataclass
 class OrchestratorState:
@@ -214,6 +230,42 @@ class Orchestrator:
             pass
         return ""
 
+    # --- dentro de Orchestrator ---
+
+    def _render_template(self, template: str, aliases: Dict[str, str], last_output: Optional[str]) -> str:
+        """Replace {{alias}} and {{last_output}} in strings."""
+        pattern = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
+        def repl(m):
+            key = m.group(1)
+            if key == "last_output":
+                return last_output or ""
+            return aliases.get(key, "")
+        return pattern.sub(repl, template)
+
+    def _llm_generate(self, prompt: str) -> str:
+        """
+        Free-form generator step. Spanish, amable, y con abreviaturas de basket expandidas.
+        Usa el mismo cliente OpenAI que el planner.
+        """
+        msgs = [
+            {"role": "system",
+            "content": (
+                "Eres ShAI. Escribe en español, claro y conciso, usando markdown cuando ayude. "
+                "Si hay abreviaturas comunes de baloncesto, expándelas: "
+                "pts→puntos, ast→asistencias, trb/reb→rebotes, stl→robos, blk→tapones, "
+                "fg%→porcentaje de campo, 3p%→porcentaje de triples, ORtg→rating ofensivo, "
+                "DRtg→rating defensivo, Net→neto. Evita jerga muy técnica si no es necesaria."
+            )},
+            {"role": "user", "content": prompt},
+        ]
+        resp = self.client.chat.completions.create(
+            model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+            messages=msgs,
+            temperature=0.2,
+        )
+        return resp.choices[0].message.content or ""
+
+
     # File/Git ops
 
     async def _fs_write(self, fs: LocalMCP, repo_abs: str, path: str, content: str, mode: str = "overwrite"):
@@ -290,13 +342,23 @@ class Orchestrator:
         stats  = await self._ensure_stats()        if need_stats else None
         remote = await self._ensure_remote()       if need_remote else None
 
+        aliases: Dict[str, str] = {}
+        last_output: Optional[str] = None
+
         for s in steps:
             t = s.get("tool", "")
 
             if t == "fs.write":
                 path, mode, content = s.get("path", ""), s.get("mode", "overwrite"), s.get("content", "")
+                # Render placeholders antes de escribir
+                content = self._render_template(content, aliases, last_output)
                 await self._fs_write(fs, repo_abs, path, content, mode=mode)  # type: ignore[arg-type]
                 side.append(f"fs.write → {path}")
+                # Si este paso tiene alias, guarda exactamente lo que se escribió
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = content
+                    last_output = content
                 continue
 
             if t == "fs.read":
@@ -306,8 +368,13 @@ class Orchestrator:
                     raise RuntimeError("Filesystem MCP has no 'read' tool")
                 abs_path = self._abs_in_repo(repo_abs, path)
                 resp = await fs.call_tool(read_tool, {"path": abs_path})  # type: ignore[union-attr]
-                results.append(f"Contenido de {path}:\n{self._extract_local_text(resp)}")
+                raw = self._extract_local_text(resp)
+                results.append(f"Contenido de {path}:\n{raw}")
                 side.append(f"fs.read → {path}")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = raw
+                last_output = raw
                 continue
 
             if t == "git.init":
@@ -352,19 +419,44 @@ class Orchestrator:
                 side.append("log.tail")
                 continue
 
+            # Free-form LLM generation step
+            if t == "llm.generate":
+                prompt = s.get("prompt", "")
+                text = self._llm_generate(prompt)
+                results.append(text)
+                side.append("llm.generate")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = text
+                last_output = text
+                continue
+
             # Stats (local MCP)
             if t == "stats.player_summary":
                 name = (await stats.find_tool(["player_summary"])) or "player_summary"  # type: ignore[union-attr]
                 resp = await stats.call_tool(name, {"player": s.get("player", "")})     # type: ignore[union-attr]
-                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                results.append(txt)
                 side.append("stats.player_summary")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = txt
+                last_output = txt
                 continue
 
             if t == "stats.top_scorers":
-                name = (await stats.find_tool(["top_scorers"])) or "top_scorers"       # type: ignore[union-attr]
-                resp = await stats.call_tool(name, {"season": int(s.get("season", 0)), "n": int(s.get("n", 10))})  # type: ignore[union-attr]
-                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                name = (await stats.find_tool(["top_scorers"])) or "top_scorers"  # type: ignore[union-attr]
+                resp = await stats.call_tool(name, {
+                    "season": int(s.get("season", 0)),
+                    "n": int(s.get("n", 10))
+                })  # type: ignore[union-attr]
+                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                results.append(txt)
                 side.append(f"stats.top_scorers → {s.get('season')}")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = txt
+                last_output = txt
                 continue
 
             if t == "stats.compare_players":
@@ -374,30 +466,53 @@ class Orchestrator:
                     "player_b": s.get("player_b", ""),
                     "basis": s.get("basis", "per_game"),
                 })  # type: ignore[union-attr]
-                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                results.append(txt)
                 side.append("stats.compare_players")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = txt
+                last_output = txt
                 continue
 
             if t == "stats.team_summary":
                 name = (await stats.find_tool(["team_summary"])) or "team_summary"  # type: ignore[union-attr]
-                resp = await stats.call_tool(name, {"season": int(s.get("season", 0)), "team": s.get("team", "")})  # type: ignore[union-attr]
-                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                resp = await stats.call_tool(name, {
+                    "season": int(s.get("season", 0)),
+                    "team": s.get("team", "")
+                })  # type: ignore[union-attr]
+                txt = self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp))
+                results.append(txt)
                 side.append("stats.team_summary")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = txt
+                last_output = txt
                 continue
 
             # Remote (HTTP MCP in Cloud Run)
             if t == "remote.echo":
                 name = (await remote.find_tool(["echo"])) or "echo"  # type: ignore[union-attr]
                 resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                txt = self._extract_any_text(resp)
+                results.append(txt)
                 side.append("remote.echo")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = txt
+                last_output = txt
                 continue
 
             if t == "remote.uppercase":
                 name = (await remote.find_tool(["uppercase"])) or "uppercase"  # type: ignore[union-attr]
                 resp = await remote.call_tool(name, {"text": s.get("text", "")})  # type: ignore[union-attr]
-                results.append(self._extract_any_text(resp) or (resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)))
+                txt = self._extract_any_text(resp)
+                results.append(txt)
                 side.append("remote.uppercase")
+                as_alias = s.get("as")
+                if as_alias:
+                    aliases[as_alias] = txt
+                last_output = txt
                 continue
 
             if t == "remote.word_count":
@@ -406,6 +521,10 @@ class Orchestrator:
                 txt = self._extract_any_text(resp)
                 results.append("word_count=" + txt if txt else "word_count=?")
                 side.append("remote.word_count")
+                as_alias = s.get("as")
+                if as_alias and txt is not None:
+                    aliases[as_alias] = txt
+                last_output = txt
                 continue
 
             side.append(f"(ignored unknown tool: {t})")
