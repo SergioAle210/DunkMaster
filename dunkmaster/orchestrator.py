@@ -98,9 +98,11 @@ class Orchestrator:
 
     # Planning
 
+    # Get the model for the router (default gpt-4.1-mini)
     def _router_model(self) -> str:
         return os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 
+    # Parse JSON with tolerance to wrappers
     def _parse_json(self, text: str) -> Dict[str, Any]:
         """Be tolerant to wrappers; try to extract the first JSON object."""
         try:
@@ -114,6 +116,7 @@ class Orchestrator:
                     pass
         return {"steps": [], "final_reply": None}
 
+    # Generate a plan from user text
     def plan(self, user_text: str) -> Dict[str, Any]:
         msgs = [{"role": "system", "content": ROUTER_SYSTEM},
                 {"role": "user", "content": user_text}]
@@ -130,6 +133,7 @@ class Orchestrator:
 
     # Helpers
 
+    # Resolve the repo path (absolute) and update current_repo if provided
     def _resolve_repo(self, plan_repo: Optional[str]) -> str:
         """Return absolute repo path and update current_repo if provided."""
         base = Path(plan_repo).expanduser().resolve() if plan_repo else None
@@ -138,6 +142,7 @@ class Orchestrator:
         self.state.current_repo = str(base)
         return str(base)
 
+    # Normalize a path to be under the repo folder
     def _abs_in_repo(self, repo_abs: str, path: str) -> str:
         """Normalize a file path to live under the selected repo folder."""
         p = Path(path)
@@ -149,6 +154,7 @@ class Orchestrator:
                 return str(Path(repo_abs) / p.name)
         return str(Path(repo_abs) / p)
 
+    # Ensure local folder exists and connect filesystem MCP
     async def _ensure_fs(self, repo_abs: str) -> LocalMCP:
         Path(repo_abs).mkdir(parents=True, exist_ok=True)
         if self.state.fs and self.state.fs.connected:
@@ -158,10 +164,12 @@ class Orchestrator:
         self.state.fs = fs
         return fs
 
+    # Ensure the local folder is a git repo (git init if needed)
     def _ensure_local_git_repo(self, repo_abs: str):
         if not (Path(repo_abs) / ".git").exists():
             subprocess.run(["git", "init", repo_abs], check=True)
 
+    # Git MCP via STDIO
     async def _ensure_git(self, repo_abs: str) -> LocalMCP:
         Path(repo_abs).mkdir(parents=True, exist_ok=True)
         self._ensure_local_git_repo(repo_abs)
@@ -290,6 +298,7 @@ class Orchestrator:
         return pattern.sub(repl, template)
     
     @staticmethod
+    # Detect if text looks like an error message (case-insensitive)
     def _looks_like_error(txt: str) -> bool:
         if not txt:
             return False
@@ -301,6 +310,7 @@ class Orchestrator:
         )
     
     @staticmethod
+    # Normalize text blocks for comparison (case-insensitive, ignore whitespace differences)
     def _normalize_block(s: str) -> str:
         if not s:
             return ""
@@ -314,6 +324,7 @@ class Orchestrator:
     # File/Git ops
 
     async def _fs_write(self, fs: LocalMCP, repo_abs: str, path: str, content: str, mode: str = "overwrite"):
+        # Use for both 'append' and 'overwrite' modes
         write_tool = (
             await fs.find_tool(["write_file"])
             or await fs.find_tool(["write", "file"])
@@ -325,6 +336,7 @@ class Orchestrator:
         abs_path = self._abs_in_repo(repo_abs, path)
 
         current = ""
+        # Try to read current content (if any) to avoid duplicate appends or identical overwrites
         read_tool = (
             await fs.find_tool(["read_file"])
             or await fs.find_tool(["read", "file"])
@@ -332,52 +344,66 @@ class Orchestrator:
         )
         if read_tool:
             try:
+                # Read current content (if any)
                 cur = await fs.call_tool(read_tool, {"path": abs_path})
+                # If read yields an error-looking text, treat as empty
                 maybe = self._extract_local_text(cur) or ""
+                # If read yields an error-looking text, treat as empty
                 current = "" if self._looks_like_error(maybe) else maybe
             except Exception:
                 current = ""
 
+        # Normalize both current and new content for comparison
         norm_current = self._normalize_block(current)
         norm_new     = self._normalize_block(content or "")
 
+        # Handle modes
         if mode == "append":
+            # Skip if new content is already present (case-insensitive, ignoring whitespace)
             if norm_new and norm_new in norm_current:
                 return {"skipped": True, "reason": "duplicate_append_block"}
+            
+            # Ensure there's a newline before appending (if current doesn't end with one)
             if current and not current.endswith("\n"):
                 current += "\n"
             content_to_write = current + (content or "")
             return await fs.call_tool(write_tool, {"path": abs_path, "content": content_to_write})
 
+        # mode == "overwrite"
         if norm_current == norm_new:
             return {"skipped": True, "reason": "identical_overwrite"}
 
         return await fs.call_tool(write_tool, {"path": abs_path, "content": content or ""})
 
+    # Git ops
     async def _git_init(self, git: LocalMCP, repo_abs: str):
         init_tool = await git.find_tool(["git_init"]) or await git.find_tool(["init"])
         if init_tool:
             return await git.call_tool(init_tool, {"repo_path": repo_abs})
         return None
 
+    # Git add
     async def _git_add(self, git: LocalMCP, repo_abs: str, files: List[str]):
         add_tool = await git.find_tool(["git_add"]) or await git.find_tool(["add"])
         if not add_tool:
             raise RuntimeError("Git MCP has no 'git_add' tool")
         return await git.call_tool(add_tool, {"repo_path": repo_abs, "files": files})
 
+    # Git commit
     async def _git_commit(self, git: LocalMCP, repo_abs: str, message: str):
         commit_tool = await git.find_tool(["git_commit"]) or await git.find_tool(["commit"])
         if not commit_tool:
             raise RuntimeError("Git MCP has no 'git_commit' tool")
         return await git.call_tool(commit_tool, {"repo_path": repo_abs, "message": message})
 
+    # Git status
     async def _git_status(self, git: LocalMCP, repo_abs: str):
         status_tool = await git.find_tool(["git_status"]) or await git.find_tool(["status"])
         if status_tool:
             return await git.call_tool(status_tool, {"repo_path": repo_abs})
         return None
 
+    # Git log
     async def _git_log(self, git: LocalMCP, repo_abs: str, max_count: int = 5):
         log_tool = await git.find_tool(["git_log"]) or await git.find_tool(["log"])
         if log_tool:
@@ -385,7 +411,7 @@ class Orchestrator:
         return None
 
     async def shutdown(self):
-        """Cerrar conexiones MCP abiertas (para Streamlit: llamarlo desde un botón)."""
+        """Close all MCP connections."""
         try:
             if self.state.fs and hasattr(self.state.fs, "close"):
                 await self.state.fs.close()
@@ -408,15 +434,16 @@ class Orchestrator:
             pass
         self.state.fs = self.state.git = self.state.stats = self.state.remote = None
 
-    # Execute plan
-
+    # Execute a plan with steps, returning (final_reply, side_log, results_texts).
     async def execute(self, plan: Dict[str, Any]) -> Tuple[str, List[str], List[str]]:
+        # Normalize plan and ensure MCPs
         plan = self._normalize_plan(plan)
         repo_abs = self._resolve_repo(plan.get("repo_path"))
         steps = plan.get("steps", [])
         side: List[str] = []
         results: List[str] = []
 
+        # Determine needed MCPs
         need_fs   = any(s.get("tool", "").startswith("fs.") for s in steps)
         need_git  = any(s.get("tool", "").startswith("git.") for s in steps)
         need_stats = any(s.get("tool", "").startswith("stats.") for s in steps)
@@ -427,6 +454,7 @@ class Orchestrator:
         aliases: Dict[str, str] = {}
         last_output: Optional[str] = None
 
+        # Execute steps sequentially
         try:
             fs     = await self._ensure_fs(repo_abs)   if need_fs else None
             git    = await self._ensure_git(repo_abs)  if need_git else None
@@ -434,12 +462,14 @@ class Orchestrator:
             remote = await self._ensure_remote()       if need_remote else None
 
             for s in steps:
+                # Each step is a dict with a "tool" key
                 if not isinstance(s, dict):
                     side.append(f"(ignored malformed step: {s!r})")
                     continue
 
                 t = s.get("tool", "") or ""
 
+                # Filesystem steps
                 if t == "fs.write":
                     path, mode, content = s.get("path", ""), s.get("mode", "overwrite"), s.get("content", "")
                     # Render placeholders antes de escribir
@@ -468,7 +498,8 @@ class Orchestrator:
                         aliases[as_alias] = raw
                     last_output = raw
                     continue
-
+                
+                # Git steps
                 if t == "git.init":
                     await self._git_init(git, repo_abs)  # type: ignore[arg-type]
                     side.append("git.init")
@@ -501,6 +532,7 @@ class Orchestrator:
                     side.append(f"git.log → {n}")
                     continue
 
+                # Log tail (local MCP logs/mcp.jsonl)
                 if t == "log.tail":
                     p = Path("logs/mcp.jsonl")
                     if p.exists():
@@ -624,6 +656,7 @@ class Orchestrator:
             reply = plan.get("final_reply") or "Listo. He ejecutado las acciones solicitadas."
             return reply, side, results
         
+        # Cleanup
         finally:
             if self.autoclose:
                 try:

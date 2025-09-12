@@ -70,12 +70,15 @@ def mcp_call(req: CallRequest) -> CallResponse:
     name = req.name
     args = req.arguments or {}
     try:
+        # Tool: echo
         if name == "echo":
             txt = str(args.get("text", ""))
             return CallResponse(content=[{"type": "text", "text": txt}])
+        # Tool: uppercase
         elif name == "uppercase":
             txt = str(args.get("text", ""))
             return CallResponse(content=[{"type": "text", "text": txt.upper()}])
+        # Tool: word_count
         elif name == "word_count":
             txt = str(args.get("text", ""))
             wc = len([w for w in txt.split() if w.strip()])

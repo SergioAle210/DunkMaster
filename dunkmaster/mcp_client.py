@@ -47,6 +47,7 @@ class RemoteMCP:
         self.connected = False
         self._tools: List[Dict[str, Any]] = []
 
+    # Connect and fetch tools
     async def connect(self):
         try:
             self.session = httpx.AsyncClient(timeout=30.0)
@@ -60,6 +61,7 @@ class RemoteMCP:
             log_mcp("error", {"server": "remote", "raw": f"connect failed: {e}"})
             raise
 
+    # Disconnect
     async def disconnect(self):
         try:
             if self.session:
@@ -67,6 +69,7 @@ class RemoteMCP:
         finally:
             self.connected = False
 
+    # List available tools
     async def list_tools(self) -> List[Dict[str, Any]]:
         try:
             log_mcp("request", {"server": "remote", "raw": {"op": "list_tools"}})
@@ -77,9 +80,11 @@ class RemoteMCP:
             log_mcp("error", {"server": "remote", "raw": f"list_tools failed: {e}"})
             raise
 
+    # Find a tool by keywords (all keywords must be present in the name)
     async def find_tool(self, keywords: List[str]) -> Optional[str]:
         return _find_tool_by_keywords(self._tools, keywords)
 
+    # Call a tool by name with arguments
     async def call_tool(self, name: str, arguments: Dict[str, Any]):
         try:
             payload = {"name": name, "arguments": arguments}
@@ -93,7 +98,7 @@ class RemoteMCP:
             log_mcp("error", {"server": "remote", "raw": f"call_tool {name} failed: {e}"})
             raise
 
-
+# Local MCP via STDIO (official servers or your stats MCP)
 class LocalMCP:
     """STDIO client to spawn official servers via npx (filesystem) or python module (git), and your stats MCP."""
     def __init__(self, name: str, command: str, args: List[str]):
@@ -103,16 +108,19 @@ class LocalMCP:
         self.session: Optional[ClientSession] = None
         self.connected = False
 
+    # Filesystem MCP via npx -y @modelcontextprotocol/server-filesystem <root>
     @staticmethod
     def filesystem(root: str) -> "LocalMCP":
         # Pass allowed directories as positional args (no flags)
         return LocalMCP("filesystem", "npx", ["-y", "@modelcontextprotocol/server-filesystem", root])
 
+    # Git MCP via python -m mcp_server_git
     @staticmethod
     def git(repo: str) -> "LocalMCP":
         # python -m mcp_server_git --repository <repo>
         return LocalMCP("git", "python", ["-m", "mcp_server_git", "--repository", repo])
 
+    # Your stats MCP via python -m your_module <server_path> --data <data_path>
     @staticmethod
     def stats(server_path: str, data_path: str) -> "LocalMCP":
         # Normalize quotes and resolve to absolute paths
@@ -126,6 +134,7 @@ class LocalMCP:
             raise RuntimeError(f"Stats data folder not found: {dp}")
         return LocalMCP("stats", sys.executable, [sp, "--data", dp])
 
+    # Connect and initialize the MCP server
     async def connect(self):
         try:
             if not shutil.which(self.params.command):
@@ -140,6 +149,7 @@ class LocalMCP:
             log_mcp("error", {"server": self.name, "raw": f"connect failed: {e}"})
             raise
 
+    # List available tools
     async def list_tools(self):
         try:
             resp = await self.session.list_tools()  # type: ignore[union-attr]
@@ -149,6 +159,7 @@ class LocalMCP:
             log_mcp("error", {"server": self.name, "raw": f"list_tools failed: {e}"})
             raise
 
+    # Call a tool by name with arguments
     async def call_tool(self, name: str, arguments: dict):
         try:
             log_mcp("request", {"server": self.name, "raw": {"name": name, "arguments": arguments}})
@@ -159,10 +170,12 @@ class LocalMCP:
             log_mcp("error", {"server": self.name, "raw": f"call_tool {name} failed: {e}"})
             raise
 
+    # Find a tool by keywords (all keywords must be present in the name)
     async def find_tool(self, keywords: List[str]) -> Optional[str]:
         tools = await self.list_tools()
         return _find_tool_by_keywords(tools.tools, keywords)  # type: ignore[attr-defined]
 
+    # Close the MCP session and process
     async def close(self):
         try:
             if self.session:
@@ -183,6 +196,7 @@ class JsonRpcMCP:
         self._id = 0
         self._tools: List[Dict[str, Any]] = []
 
+    # Low-level JSON-RPC call
     async def _rpc(self, method: str, params: dict) -> dict:
         self._id += 1
         payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
@@ -197,6 +211,7 @@ class JsonRpcMCP:
         log_mcp("response", {"server": self.server_name, "raw": res})
         return res
 
+    # Connect and fetch tools
     async def connect(self):
         self.session = httpx.AsyncClient(timeout=30.0)
         await self._rpc("initialize", {})
@@ -205,15 +220,19 @@ class JsonRpcMCP:
         self.connected = True
         log_mcp("sync", {"server": self.server_name, "raw": "connected"})
 
+    # List available tools
     async def list_tools(self):
         return {"tools": self._tools}
 
+    # Find a tool by keywords (all keywords must be present in the name)
     async def find_tool(self, keywords: List[str]) -> Optional[str]:
         return _find_tool_by_keywords(self._tools, keywords)
 
+    # Call a tool by name with arguments
     async def call_tool(self, name: str, arguments: dict):
         return await self._rpc("tools/call", {"name": name, "arguments": arguments})
 
+    # Close the MCP session
     async def close(self):
         try:
             await self._rpc("shutdown", {})

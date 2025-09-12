@@ -59,11 +59,13 @@ def _ensure_loop():
         th.start()
         st.session_state.loop = loop
 
+# Run a coroutine in the session's event loop and wait for the result
 def run_coro(coro):
     _ensure_loop()
     fut = asyncio.run_coroutine_threadsafe(coro, st.session_state.loop)
     return fut.result()
 
+# Humanize common basketball stats abbreviations
 def humanize_stats(text: str) -> str:
     if not text:
         return text
@@ -88,6 +90,7 @@ def humanize_stats(text: str) -> str:
         out = re.sub(pat, repl_txt, out, flags=re.IGNORECASE)
     return out
 
+# Render a message bubble
 def render_msg(role: str, name: str, text: str):
     side = "user" if role == "user" else "bot"
     safe = humanize_stats(text or "")
@@ -182,6 +185,7 @@ if prompt:
     plan = orch.plan(prompt)
 
     try:
+        # Execute plan if there are steps, otherwise just ask the LLM
         if plan.get("steps"):
             reply, side, results = run_coro(orch.execute(plan))
             mem.add_assistant(reply)
@@ -192,6 +196,8 @@ if prompt:
 
             has_results = any(bool(r) for r in (results or []))
             has_side = any(bool(s) for s in (side or []))
+
+            # Show details expander if there are results or side effects
             if has_results or has_side:
                 with st.expander("Ver detalles de ejecución (MCP)", expanded=False):
                     if has_results:
@@ -205,9 +211,11 @@ if prompt:
                             if s:
                                 st.write(f"- {s}")
         else:
-            # chat puro con contexto
+            # Just ask the LLM
             answer = llm.ask(mem.window())
             mem.add_assistant(answer)
+
+            # Append and render
             st.session_state.chat.append({"role": "assistant", "text": answer})
             render_msg("assistant", "ShAI", answer)
     except Exception as e:
